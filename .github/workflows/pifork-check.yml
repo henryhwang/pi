@@ -58,10 +58,11 @@ jobs:
           fi
 
       # The only code unique to pifork is copy mode, so these two suites are what the branch adds on
-      # top of the upstream test matrix that ci.yml runs on main.
+      # top of the upstream test matrix that ci.yml runs on main. The vitest file mocks a module, so
+      # since upstream's 1.10.0 worker-sharing split it runs in the isolated project (vitest.base.ts
+      # routes every file with `vi.mock` there), not in the default one.
       - name: Copy-mode tests
         run: |
           set -euo pipefail
           npm --prefix packages/tui test
-          cd packages/coding-agent
-          node "$(git rev-parse --show-toplevel)/node_modules/vitest/dist/cli.js" --run test/clipboard-copy-mode.test.ts
+          node node_modules/vitest/dist/cli.js --run --project pi-coding-agent-isolated test/clipboard-copy-mode.test.ts
