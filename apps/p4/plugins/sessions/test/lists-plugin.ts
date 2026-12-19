@@ -8,27 +8,26 @@ import {
 	attention,
 	bool,
 	defineFacet,
-	defineMark,
-	defineSelection,
 	marked,
 	type P4Principal,
 	type PluginFacet,
-	ReadAt,
+	plugin,
 	type SelectionSpec,
-	SessionSummary,
-	SessionWorkspace,
 	unread,
 } from "@earendil-works/p4/v1";
 import { serveMarks, serveSelections } from "@earendil-works/p4/v1/server";
+import { ReadAt, SessionSummary, SessionWorkspace } from "../contract.ts";
+
+const testNames = plugin("test");
 
 /** The sidebar's pins: its own mark. */
-export const Pinned = defineMark("test.pinned", bool(), false);
+export const Pinned = testNames.mark("pinned", bool(), false);
 
 /** The newest activity first. */
 const NEWEST: SelectionSpec["sort"] = [{ by: "touchedAt", dir: "desc" }];
 
 /** The sessions anywhere below that ask for the viewer: working or failed, unread for them, or pinned. */
-export const ActiveSessions = defineSelection("test.active-sessions", {
+export const ActiveSessions = testNames.selection("active-sessions", {
 	kinds: [SessionWorkspace],
 	depth: "below",
 	where: anyOf(
@@ -40,7 +39,7 @@ export const ActiveSessions = defineSelection("test.active-sessions", {
 });
 
 /** The sessions right in a workspace. */
-export const ProjectSessions = defineSelection("test.project-sessions", {
+export const ProjectSessions = testNames.selection("project-sessions", {
 	kinds: [SessionWorkspace],
 	depth: "here",
 	sort: NEWEST,

@@ -1,68 +1,68 @@
-// The session's row facts (target §9, "The session's row facts"; §14): what every list shows of a session, derived from
-// its agent thing's row and published to the World after A's own commits (`setRowFacts`: its own commit, idempotent).
-// One object publishes them (`FactsPublisher`): after each applied report, and once at its start for every row (the
-// start pass), so a crash between a report's commit and its publication leaves no stale row past the next start.
+// The session's row facts (target §9, §14): what every list shows of a session, published to the World from A's row.
+// Published after each applied report and once at start for every row, so a crash between a report's commit and its
+// publication leaves no stale row past the next start.
 //
-// The rule (one source of truth, no order to keep across callers): a session's publications run one at a time, and each
-// reads, at its own turn, A's row as committed now and the World's facts of the session, and writes only when they
-// differ. So the last publication of a session always shows its newest committed row: a start pass that compared an
-// older row can never write that row's facts over a report's, a publication that failed is made by the next one (it
-// still differs), and a change the World already shows (a subagent's activity) writes nothing. Nothing is recorded per
-// publication: a report costs one keyed read of A's row and a read of the World's memory, and a things commit only when
-// the facts changed.
+// A session's publications run one at a time; each reads, at its turn, A's row as committed now and the World's facts,
+// and writes only when they differ. So the last publication always shows the newest committed row: a start pass that
+// compared an older row never writes over a report's, a failed publication is made by the next one, and a change the
+// World already shows writes nothing. Nothing is recorded per publication: a report costs one keyed read of A's row and
+// a read of the World's memory, and a things commit only when the facts changed.
 
 import {
 	type Attention,
 	type Context,
+	type EpochMs,
 	type FacetHost,
-	local,
 	method,
 	obj,
 	type P4Principal,
 	type Reference,
 	reportError,
-	str,
+	SessionId,
 } from "@earendil-works/p4/v1";
+import type { ConversationKey } from "@earendil-works/p4/v1/harness";
 import { setRowFacts, Things } from "@earendil-works/p4/v1/server";
 import { type RunState, type SessionSummary, SessionWorkspace } from "./contract.ts";
 import { pages } from "./pages.ts";
+import { sessionsPlugin } from "./plugin.ts";
 import { AgentStore } from "./store.ts";
 
 /** A session's facts: when it was last active, what it asks of its viewers, its summary. */
-type Facts = { readonly touchedAt: number; readonly attention: Attention; readonly summary: SessionSummary };
+type Facts = { readonly touchedAt: EpochMs; readonly attention: Attention; readonly summary: SessionSummary };
 
 /** The sessions' facts publisher (server code of this plugin): see the file's head. */
-export const FactsPublisher = local("sessions.facts-publisher", {
+export const FactsPublisher = sessionsPlugin.local("facts-publisher", {
 	version: 1,
 	params: {},
 	members: {
 		/** Publishes session `session`'s facts as its agent thing's row says now, if the World shows others. */
-		publish: method(obj({ session: str() })),
+		publish: method(obj({ session: SessionId })),
 	},
 });
 
 /** What the facts are derived from: an agent thing's row. */
 type FactsSource = {
-	readonly createdAt: number;
-	readonly lastMessage: number;
+	readonly createdAt: EpochMs;
+	readonly lastMessageAt: EpochMs;
 	readonly run: RunState;
 	readonly busy: number;
-	readonly answeredAt: number;
+	readonly answeredAt: EpochMs;
+	readonly main: ConversationKey;
 };
 
 /**
- * The facts of a session whose agent thing's row is `row`: last active at its newest message (its making before the
- * first); failed, else working, else nothing (the World's `needs-you` has no producer in a session); the summary
- * without a failure's detail.
+ * The facts of a session whose agent thing's row is `row`: last active at its newest message, an input or a final
+ * answer (its making before the first), so a run's steps never move it in a list; failed, else working, else nothing
+ * (the World's `needs-you` has no producer in a session); the summary without a failure's detail.
  */
 export function factsOf(row: FactsSource): Facts {
-	const { run, busy, answeredAt } = row;
+	const { run, busy, answeredAt, main } = row;
 	const reason = run.kind === "failed" || run.kind === "stopped" ? run.reason : undefined;
 	const attention: Attention = run.kind === "failed" ? "failed" : busy > 0 ? "working" : "none";
 	return {
-		touchedAt: row.lastMessage || row.createdAt,
+		touchedAt: row.lastMessageAt || row.createdAt,
 		attention,
-		summary: { run: run.kind, ...(reason === undefined ? {} : { reason }), busy, answeredAt },
+		summary: { run: run.kind, ...(reason === undefined ? {} : { reason }), busy, answeredAt, main },
 	};
 }
 
@@ -73,7 +73,13 @@ export function sameFacts(a: Facts, b: Facts): boolean {
 
 /** Whether `a` and `b` are the same summary, field by field. */
 function sameSummary(a: SessionSummary, b: SessionSummary): boolean {
-	return a.run === b.run && a.reason === b.reason && a.busy === b.busy && a.answeredAt === b.answeredAt;
+	return (
+		a.run === b.run &&
+		a.reason === b.reason &&
+		a.busy === b.busy &&
+		a.answeredAt === b.answeredAt &&
+		a.main === b.main
+	);
 }
 
 /**
@@ -85,8 +91,8 @@ export function serveFacts(host: FacetHost<P4Principal>): void {
 		const store = self.get(AgentStore, {});
 		const things = self.get(Things, {});
 		/** Each session's publication under way: the next waits for it (the entry goes when the last one settles). */
-		const turns = new Map<string, Promise<void>>();
-		const publish = (session: string, context: Context): Promise<void> => {
+		const turns = new Map<SessionId, Promise<void>>();
+		const publish = (session: SessionId, context: Context): Promise<void> => {
 			// `publishNow` reports its failures and never rejects.
 			const run = (turns.get(session) ?? Promise.resolve()).then(() => publishNow(store, things, session, context));
 			turns.set(session, run);
@@ -108,7 +114,7 @@ export function serveFacts(host: FacetHost<P4Principal>): void {
 async function publishNow(
 	store: Reference<typeof AgentStore>,
 	things: Reference<typeof Things>,
-	session: string,
+	session: SessionId,
 	context: Context,
 ): Promise<void> {
 	try {
@@ -143,7 +149,7 @@ function sameAsWorld(facts: Facts, world: WorldFacts): boolean {
 export async function healFacts(
 	store: Reference<typeof AgentStore>,
 	things: Reference<typeof Things>,
-	publish: (session: string, context: Context) => Promise<void>,
+	publish: (session: SessionId, context: Context) => Promise<void>,
 	context: Context,
 ): Promise<number> {
 	let asked = 0;

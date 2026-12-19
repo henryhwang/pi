@@ -1,14 +1,14 @@
-// Signing the page out (`src/api/v1/sign-out.ts`, `/v1/web`'s `signOut`) in a browser, through the chrome's account
-// menu: the sign-in ends on the server and the page loads signed out; a token another tab kept meanwhile stays; the
-// sign-in ended is the one the page started with, also when another tab replaced or forgot the stored token before the
-// click. (A refused or unreachable sign-out: `plugins/chrome/test/account-menu.test.ts`.) Skipped without
-// `P4_BROWSER_TESTS=1` and `CHROMIUM_BIN`.
+// Signing the page out (`src/api/v1/sign-out.ts`, `/v1/web`'s `signOut`) in a browser, through Sign out in the person's
+// own modal route (the account opens it): the sign-in ends on the server and the page loads signed out; a token another
+// tab kept meanwhile stays; the sign-in ended is the one the page started with, also when another tab replaced or
+// forgot the stored token before the click. (A refused or unreachable sign-out: `plugins/chrome/test/account.test.ts`.)
+// Skipped without `P4_BROWSER_TESTS=1` and `CHROMIUM_BIN`.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE } from "@earendil-works/p4/v1";
-import { SignIns } from "@earendil-works/p4/v1/server";
-import { BROWSER_SKIP, DESKTOP, type OpenedPage, openPage } from "@earendil-works/p4/v1/testing";
+import { BACKGROUND_CONTEXT as context, SIGN_IN_STORAGE, type SignInId } from "@earendil-works/p4/v1";
+import { SignIns } from "@earendil-works/p4/v1/server/sign-in";
+import { BROWSER_SKIP, DESKTOP, ids, type OpenedPage, openPage } from "@earendil-works/p4/v1/testing";
 
 const TOKEN = `localStorage.getItem(${JSON.stringify(SIGN_IN_STORAGE)})`;
 
@@ -17,14 +17,14 @@ async function signedIn(fn: (page: OpenedPage) => Promise<void>): Promise<void> 
 	const page = await openPage(
 		{
 			plugins: [],
-			as: { kind: "person", id: "anna", name: "anna" },
+			as: { kind: "person", person: ids.person("anna"), name: "anna" },
 			viewport: DESKTOP,
 		},
 		context,
 	);
 	try {
 		await page.open("/");
-		await page.browser.wait(`document.querySelector("[data-account-menu]") !== null`);
+		await page.browser.wait(`document.querySelector("[data-account]") !== null`);
 		await fn(page);
 	} finally {
 		await page.close(context);
@@ -32,23 +32,24 @@ async function signedIn(fn: (page: OpenedPage) => Promise<void>): Promise<void> 
 }
 
 /** Anna's sign-ins left on the server, by id. */
-function left(page: OpenedPage): Promise<readonly string[]> {
+function left(page: OpenedPage): Promise<readonly SignInId[]> {
 	return page.server.host.root(
 		async (ctx) =>
-			(await (await ctx.get(SignIns, {})).rows.ofPersonByLastUse.page({ person: "anna" }, 10, ctx)).items.map(
-				({ id }) => id,
-			),
+			(
+				await (await ctx.get(SignIns, {})).rows.ofPersonByLastUse.page({ person: ids.person("anna") }, 10, ctx)
+			).items.map(({ signIn }) => signIn),
 		context,
 	);
 }
 
 /** Another sign-in of Anna's, as another tab of the origin signing in again makes. */
-function anotherTab(page: OpenedPage): Promise<{ readonly id: string; readonly token: string }> {
+function anotherTab(page: OpenedPage): Promise<{ readonly signIn: SignInId; readonly token: string }> {
 	return page.server.host.root(
 		async (ctx) =>
 			(await ctx.get(SignIns, {})).issue(
 				{
-					person: { id: "anna", name: "anna" },
+					person: ids.person("anna"),
+					name: "anna",
 					provider: "test",
 					subject: "anna",
 					label: "tab 2",
@@ -60,10 +61,10 @@ function anotherTab(page: OpenedPage): Promise<{ readonly id: string; readonly t
 	);
 }
 
-/** Clicks the account menu's Sign out. */
+/** Opens the person's own modal route from the account and clicks its Sign out. */
 async function signOut(page: OpenedPage): Promise<void> {
-	await page.browser.click("[data-account-menu]");
-	await page.browser.click(":is([data-account-popup], [data-account-sheet]) [data-account-sign-out]");
+	await page.browser.click("[data-account]");
+	await page.browser.click("[data-me] [data-me-sign-out]");
 }
 
 describe("signing the page out", { skip: BROWSER_SKIP }, () => {
@@ -83,13 +84,13 @@ describe("signing the page out", { skip: BROWSER_SKIP }, () => {
 			await page.browser.evaluate(`(() => {
 				const real = window.fetch;
 				window.fetch = (input, init) => {
-					if (String(input).endsWith("/_p4/sign-out")) localStorage.setItem(${JSON.stringify(SIGN_IN_STORAGE)}, ${JSON.stringify(other.token)});
+					if (String(input).endsWith("/_pi-roam/sign-out")) localStorage.setItem(${JSON.stringify(SIGN_IN_STORAGE)}, ${JSON.stringify(other.token)});
 					return real(input, init);
 				};
 			})()`);
 			await signOut(page);
 			await page.browser.wait(
-				`document.querySelector("[data-account-menu]") !== null && ${TOKEN} === ${JSON.stringify(other.token)}`,
+				`document.querySelector("[data-account]") !== null && ${TOKEN} === ${JSON.stringify(other.token)}`,
 			);
 		});
 	});
@@ -105,10 +106,10 @@ describe("signing the page out", { skip: BROWSER_SKIP }, () => {
 			await signOut(page);
 			// The page loads again on the other tab's sign-in, which stays; the page's own ended.
 			await page.browser.wait(
-				`document.querySelector("[data-account-menu]") !== null && ${TOKEN} === ${JSON.stringify(other.token)}`,
+				`document.querySelector("[data-account]") !== null && ${TOKEN} === ${JSON.stringify(other.token)}`,
 			);
-			assert.notEqual(mine, other.id);
-			assert.deepEqual(await left(page), [other.id]);
+			assert.notEqual(mine, other.signIn);
+			assert.deepEqual(await left(page), [other.signIn]);
 		});
 	});
 

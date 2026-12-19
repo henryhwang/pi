@@ -1,41 +1,46 @@
-// Server code that sets a place up: a plain workspace below Pi for a person, with a notebook, and a session in a
-// workspace with a model chosen. Trusted: it checks no caller (the things layer checks the makes).
+// Server code that sets a place up: a project (the coding plugin's workspace kind) below Pi for a person, with a
+// document, and a session in a workspace with a model chosen. Trusted: it checks no caller (the things layer checks the
+// makes).
 import {
 	type Context,
-	type ModelChoice,
-	NotesKind,
-	Plain,
+	type FolderPath,
+	type PersonId,
 	type Reference,
-	SessionWorkspace,
+	type SessionId,
+	sessionOf,
+	type WorkspaceId,
 } from "@earendil-works/p4/v1";
+import { Project } from "@earendil-works/p4/v1/coding";
+import type { ModelChoice } from "@earendil-works/p4/v1/harness";
+import { type DocumentId, DocumentKind } from "@earendil-works/p4/v1/markdown-documents";
 import { makeThing, makeWorkspace, type Things } from "@earendil-works/p4/v1/server";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 
-/** Makes "Home" below Pi for person `owner`, with the notebook "Groceries" the agents may only read; their ids. */
+/** Makes the project "Home" below Pi for person `owner`, working in `folder`, with the document "Groceries"; their ids. */
 export async function setUpHome(
 	things: Reference<typeof Things>,
-	owner: string,
+	{ owner, folder }: { owner: PersonId; folder: FolderPath },
 	ctx: Context,
-): Promise<{ readonly home: string; readonly notebook: string }> {
+): Promise<{ readonly home: WorkspaceId; readonly document: DocumentId }> {
 	const pi = await things.pi({}, ctx);
-	const by = { kind: "person", person: owner } as const; // made for them: put in, with every workspace tick
-	const { workspace: home } = await makeWorkspace(things, Plain, { workspace: pi, name: "Home", input: {}, by }, ctx);
-	// The agents read it until someone gives them Write: their default Write left out of this link.
-	const without = { agents: ["write"] };
-	const { thing: notebook } = await makeThing(
+	const by = { kind: "person", person: owner } as const; // made for them: their maker's row makes them its Admin
+	const input = { folder }; // the project's sessions start there, on this device
+	const { workspace: home } = await makeWorkspace(things, Project, { workspace: pi, name: "Home", input, by }, ctx);
+	const { thing: document } = await makeThing(
 		things,
-		NotesKind,
-		{ workspace: home, name: "Groceries", input: {}, by, without },
+		DocumentKind,
+		{ workspace: home, name: "Groceries", input: {}, by },
 		ctx,
 	);
-	return { home, notebook };
+	return { home, document };
 }
 
 /** Makes session `name` in `workspace` for person `owner`, its agents on `model`; its id. */
 export async function startSession(
 	things: Reference<typeof Things>,
-	{ workspace, name, owner, model }: { workspace: string; name: string; owner: string; model: ModelChoice },
+	{ workspace, name, owner, model }: { workspace: WorkspaceId; name: string; owner: PersonId; model: ModelChoice },
 	ctx: Context,
-): Promise<string> {
+): Promise<SessionId> {
 	const by = { kind: "person", person: owner } as const;
 	const { workspace: session } = await makeWorkspace(
 		things,
@@ -43,5 +48,5 @@ export async function startSession(
 		{ workspace, name, input: { model }, by },
 		ctx,
 	);
-	return session;
+	return sessionOf(session); // a session's workspace is the session
 }

@@ -4,35 +4,49 @@
 // yet) by the set it was started with and a ready one by what it says it runs (`PluginRuntime.runs`), ships exactly
 // what the worker does not run yet, per plugin (a failed plugin keeps its old script), clears a crash's failure and is
 // not held up by a start that failed; reloads settle when the worker exits; a stop suspends the session first, arms the
-// kill once (also for a worker that said it leaves) and none for one that exited; a link lost by either side gives the
-// worker the grace to exit (the server's close of it a crash unless a stop follows; the worker's own close as its exit
-// decides); an exit counts only once the server's store settled, as a crash when the worker's close failed; `pids`
-// lists every worker process not exited. Most cases fork a stand-in worker (`stand-in.ts`) that speaks the control
-// messages and is steered by the test over a socket; the session's lock and the worker's close fork the real worker
-// (`WORKER` of p4's base) with the fixture plugins in `workers/`, built by `workerScripts` as a Pi builds them, which
-// tell the test over the same socket where they are: no test reads a process's state from `/proc`. What it reports of
-// its workers' plugins (their `ready`, each reload's answer, their exit) reaches the base in that order, each report
-// naming its worker's number, higher for each next worker of a session (also one a new runner starts).
+// kill once (also for a worker that said it leaves) and none for one that exited; a link the server closes once the
+// start's context ended (a server's close) is a stop, starting or running; a link lost by either side gives the worker
+// the grace to exit, and a running worker's exit after it (the server's close, its own close and an exit 0, or the
+// grace's kill) is a lost link its session's next start recovers from once a minute (on the monotonic clock), a second
+// within the minute failing it (a starting worker's lost link, or a non-zero exit after its own close, is a crash), a
+// reload it interrupts failed, nothing armed or reported once the runner's object ended or it closed; an exit counts
+// only once the server's store settled, as a crash when the worker's close failed; `pids` lists every worker process
+// not exited. Most cases fork a stand-in worker (`stand-in.ts`) that speaks the control messages and is steered by the
+// test over a socket; the session's lock, the worker's close and its own close of its link when no disconnect comes
+// fork the real worker (`WORKER` of p4's base) with the fixture plugins in `workers/`, built by `workerScripts` as a Pi
+// builds them, which tell the test over the same socket where they are: no test reads a process's state from `/proc`.
+// What it reports of its workers' plugins (their `ready`, each reload's answer, their exit) reaches the base in that
+// order, each report naming its worker's number, higher for each next worker of a session (also one a new runner
+// starts). Workers start with Node's compile cache in the Pi's cache directory, and with the plugins excluded on
+// purpose, told again (no reload) whenever a rollout finds them changed.
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { closeSync, constants, openSync } from "node:fs";
 import { mkdir, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { type Context, BACKGROUND_CONTEXT as context, type Link, Session, withCancel } from "@earendil-works/p4/v1";
+import {
+	type Context,
+	BACKGROUND_CONTEXT as context,
+	type Link,
+	type PluginName,
+	Session,
+	type SessionId,
+	withCancel,
+} from "@earendil-works/p4/v1";
 import { type PluginScript, processLock, type WorkerIncarnation } from "@earendil-works/p4/v1/server";
-import { workerScripts } from "@earendil-works/p4/v1/testing";
-import { WORKER } from "../../../src/install.ts";
-import { FORCED_EXIT_MS } from "../../../src/worker.ts";
+import { ids, workerScripts } from "@earendil-works/p4/v1/testing";
+import { FORCED_EXIT_MS, WORKER } from "../../../test/base.ts";
 import { collected, eventually } from "../../../test/until.ts";
-import { LocalRunner, START_MS } from "../local-runner.ts";
+import { warmWorkers } from "../../../test/worker-cache.ts";
+import { LocalRunner, RECOVERY_MS, START_MS } from "../local-runner.ts";
 import { GRACE_MS, type RunnerRuntime } from "../worker-process.ts";
 
 /** The stand-in worker's entry. */
@@ -66,7 +80,11 @@ function only(all: readonly PluginScript[], name: string): readonly PluginScript
 }
 
 /** A session's address, as the route's stand-in reads it. */
-type Addressed = { readonly params: { readonly id: string } };
+type Addressed = { readonly params: { readonly session: SessionId } };
+
+/** The sessions the cases run. */
+const A = ids.session("a");
+const B = ids.session("b");
 
 /** The idle time of the worker whose end the fork case holds (shorter than the join it holds). */
 const IDLE_MS = 1_000;
@@ -78,6 +96,8 @@ type Rig = {
 	readonly runtime: RunnerRuntime;
 	/** The worker scripts a start or a rollout reads; replace it to change them. */
 	scripts: () => Promise<readonly PluginScript[]>;
+	/** The plugins excluded on purpose a start or a rollout reads; replace it to change them. */
+	excluded: readonly PluginName[];
 	/** When the commits queued in the server's store settled (none are queued): replace it to hold an exit. */
 	settled: () => Promise<void>;
 	/** The route's `suspend`, `retry` and `recover` calls, in order. */
@@ -94,6 +114,9 @@ type Rig = {
 /** A rig whose workers are stand-ins (or `worker`'s processes), idle for `idleMs` before they stop themselves. */
 async function rig(worker?: RunnerRuntime["worker"], idleMs = 60_000): Promise<Rig> {
 	const dataDir = await mkdtemp(join(tmpdir(), "p4-runner-"));
+	// Apart from the data directory's cache/: the cache-path case checks that workers take this one.
+	const cacheDir = join(dataDir, "elsewhere", "cache");
+	await warmWorkers(cacheDir);
 	const arrivals: Socket[] = [];
 	const waiting: ((socket: Socket) => void)[] = [];
 	const gate: Server = createServer((socket) => {
@@ -105,17 +128,19 @@ async function rig(worker?: RunnerRuntime["worker"], idleMs = 60_000): Promise<R
 	const route: string[] = [];
 	const reported: string[] = [];
 	const incarnations: WorkerIncarnation[] = [];
-	/** What the route was asked for session `id`, and what its worker was doing then. */
+	/** What the route was asked for session `params.session`, and what its worker was doing then. */
 	const asked = (call: string, { params }: Addressed): void =>
-		void route.push(`${call} ${params.id}: ${t.runner.state()[params.id]?.status ?? "none"}`);
+		void route.push(`${call} ${params.session}: ${t.runner.state()[params.session]?.status ?? "none"}`);
 	// What the runner reads of the server's runtime: of its store only the queued commits, of the route its controls.
 	const runtime: RunnerRuntime = {
 		dataDir,
+		cacheDir,
 		store: { settled: () => t.settled() },
 		// The stand-in imports the base's control messages from source, as the real worker of a checkout does.
 		worker: worker ?? { entry: STAND_IN, execArgv: ["--conditions=source", "--disable-warning=ExperimentalWarning"] },
 		workerIdleMs: idleMs,
 		workerScripts: () => t.scripts(),
+		excluded: () => t.excluded,
 		workerReported: (session, report) => {
 			const failed =
 				report.kind === "exited" || report.kind === "runs" ? [] : report.report.failed.map(({ plugin }) => plugin);
@@ -135,6 +160,7 @@ async function rig(worker?: RunnerRuntime["worker"], idleMs = 60_000): Promise<R
 		runner: new LocalRunner(() => runtime),
 		runtime,
 		scripts: async () => scriptsOf("1"),
+		excluded: [],
 		settled: async () => {},
 		route,
 		reported,
@@ -177,33 +203,32 @@ async function rollout(t: Rig): Promise<{ readonly kind: string; readonly host: 
 	return (await t.runner.reload(context)).hosts.map(({ kind, host }) => ({ kind, host }));
 }
 
-/** Session `id`'s worker as `runner` sees it, once `done` holds for it. */
-function stateOf(runner: LocalRunner, id: string, done: (status: string | undefined) => boolean) {
+/** Session `session`'s worker as `runner` sees it, once `done` holds for it. */
+function stateOf(runner: LocalRunner, session: SessionId, done: (status: string | undefined) => boolean) {
 	return eventually(
-		() => runner.state()[id],
+		() => runner.state()[session],
 		(state) => done(state?.status),
 	);
 }
 
-/** A stand-in started and ready for session `id`: what it reported first, and the link to it. */
-async function ready(t: Rig, id = "a"): Promise<{ readonly worker: StandIn; readonly link: Link }> {
-	const { link } = await t.runner.start(Session({ id }), context);
+/** A stand-in started by `runner` (the rig's) and ready for session `session`: what it reported first, its link. */
+async function ready(
+	t: Rig,
+	session = A,
+	runner = t.runner,
+): Promise<{ readonly worker: StandIn; readonly link: Link }> {
+	const { link } = await runner.start(Session({ session }), context);
 	const worker = await t.standIn();
 	await worker.next();
 	worker.say("ready");
-	await stateOf(t.runner, id, (status) => status === "running");
+	await stateOf(runner, session, (status) => status === "running");
 	return { worker, link };
 }
 
-/** The pid of session `id`'s worker, which runs. */
-function pidOf(runner: LocalRunner, id: string): number {
-	const state = runner.state()[id];
+/** The pid of session `session`'s worker, which runs. */
+function pidOf(runner: LocalRunner, session: SessionId): number {
+	const state = runner.state()[session];
 	return state?.status === "running" ? state.pid : assert.fail(JSON.stringify(state));
-}
-
-/** The name of the socket Chord's `processLock(name)` listens on (`packages/chord/src/node/workers/lock.ts`). */
-function lockName(name: string): string {
-	return `chord-lock-${createHash("sha256").update(name).digest("hex").slice(0, 32)}`;
 }
 
 /** Whether `promise` settled within a few turns. */
@@ -226,13 +251,13 @@ describe("what the local runner reports of its workers' plugins", () => {
 
 	it("reports a worker's ready, each reload's answer with what failed there, and its exit, in that order", async () => {
 		t.scripts = async () => scriptsWith({ p: "1", q: "1" });
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		worker.say("failing");
 		assert.deepEqual(await worker.next(), { event: "failing", scripts: "" });
 		worker.say("ready");
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await stateOf(t.runner, A, (status) => status === "running");
 		t.scripts = async () => scriptsWith({ p: "2", q: "2" });
 		assert.deepEqual(await rollout(t), [{ kind: "reloaded", host: "a" }]);
 		worker.say("exit");
@@ -248,7 +273,7 @@ describe("what the local runner reports of its workers' plugins", () => {
 		assert.deepEqual(await rollout(t), [], "nothing shipped");
 		assert.deepEqual(t.reported, ["ready a", "runs a"]);
 		// A starting worker's skip reports nothing: its `ready` will.
-		await t.runner.start(Session({ id: "b" }), context);
+		await t.runner.start(Session({ session: B }), context);
 		const next = await t.standIn();
 		await next.next();
 		assert.deepEqual(await rollout(t), []);
@@ -273,13 +298,13 @@ describe("what the local runner reports of its workers' plugins", () => {
 	it("names in each report the number of the worker that made it, higher for each next worker of the session, also of another runner", async () => {
 		await ready(t);
 		await rollout(t);
-		await t.runner.stop("a");
+		await t.runner.stop(A);
 		await ready(t);
-		await t.runner.stop("a");
+		await t.runner.stop(A);
 		// The runner plugin reloaded: a new runner on the same server, nothing of the old one's queues kept.
 		const successor = new LocalRunner(() => t.runtime);
 		try {
-			await successor.start(Session({ id: "a" }), context);
+			await successor.start(Session({ session: A }), context);
 			const worker = await t.standIn();
 			await worker.next();
 			worker.say("ready");
@@ -299,7 +324,7 @@ describe("what the local runner reports of its workers' plugins", () => {
 	});
 
 	it("reports the exit of a worker that never said it was ready", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		worker.say("exit");
@@ -318,8 +343,18 @@ describe("the local runner's rollouts", () => {
 	});
 	afterEach(() => t.close());
 
+	it("tells a worker the plugins excluded on purpose at its start and when a rollout finds them changed, no reload", async () => {
+		t.excluded = [ids.plugin("acme.board")];
+		const { worker } = await ready(t);
+		worker.say("excluded");
+		assert.deepEqual(await worker.next(), { event: "started-excluded", scripts: "acme.board" });
+		t.excluded = [ids.plugin("acme.board"), ids.plugin("acme.pins")];
+		assert.deepEqual(await rollout(t), [], "the scripts it runs: nothing reloads");
+		assert.deepEqual(await worker.next(), { event: "excluded", scripts: "acme.board,acme.pins" });
+	});
+
 	it("an apply during a worker's start reaches it once it is ready, with the new scripts", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		assert.deepEqual(await worker.next(), { event: "start", scripts: "1" });
 		t.scripts = async () => scriptsOf("2");
@@ -340,7 +375,7 @@ describe("the local runner's rollouts", () => {
 			read.resolve();
 			return old.promise;
 		};
-		const started = t.runner.start(Session({ id: "a" }), context);
+		const started = t.runner.start(Session({ session: A }), context);
 		await read.promise;
 		t.scripts = async () => scriptsOf("2");
 		const applied = rollout(t);
@@ -354,7 +389,7 @@ describe("the local runner's rollouts", () => {
 	});
 
 	it("an apply back to what the worker runs, behind a change not answered yet, ships again (Astra B3)", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		t.scripts = async () => scriptsOf("2");
@@ -371,6 +406,7 @@ describe("the local runner's rollouts", () => {
 	it("two reloads the worker's exit interrupts both settle", async () => {
 		const { worker } = await ready(t);
 		worker.say("mute");
+		assert.deepEqual(await worker.next(), { event: "mute", scripts: "" });
 		t.scripts = async () => scriptsOf("2");
 		const first = rollout(t);
 		t.scripts = async () => scriptsOf("3");
@@ -378,11 +414,11 @@ describe("the local runner's rollouts", () => {
 		assert.deepEqual(await worker.next(), { event: "reload", scripts: "2" });
 		worker.say("exit");
 		for (const applied of [first, second]) assert.deepEqual(await applied, [{ kind: "failed", host: "a" }]);
-		assert.equal(t.runner.state().a?.status, "failed");
+		assert.equal(t.runner.state()[A]?.status, "failed");
 	});
 
 	it("a reload queued during the start settles when the worker exits before it is ready", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		t.scripts = async () => scriptsOf("2");
@@ -409,18 +445,18 @@ describe("the local runner's rollouts", () => {
 		assert.deepEqual(await worker.next(), { event: "reload", scripts: "1,1" });
 	});
 
-	// D144 for p4's runner (Chord's workers decide the same): a rollout decides a starting worker from the set it was
+	// As Chord's workers decide it: a rollout decides a starting worker from the set it was
 	// started with, so an apply waits for no `ready`; a plugin that then fails at the start is shipped by the next apply.
 	it("an apply of the start's set while the worker starts ships nothing at once; a plugin failing at the start ships next", async () => {
 		t.scripts = async () => scriptsWith({ p: "1", q: "1" });
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		worker.say("failing");
 		assert.deepEqual(await worker.next(), { event: "failing", scripts: "" });
 		assert.deepEqual(await rollout(t), [], "the start's set: nothing to ship, no wait for ready");
 		worker.say("ready");
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await stateOf(t.runner, A, (status) => status === "running");
 		assert.deepEqual(await rollout(t), [{ kind: "reloaded", host: "a" }]);
 		assert.deepEqual(await worker.next(), { event: "reload", scripts: "1,1" });
 		assert.deepEqual(await rollout(t), [], "both loaded now");
@@ -430,13 +466,13 @@ describe("the local runner's rollouts", () => {
 	// with `reload_failed`), never a guess: a rollout back to it ships nothing, the set it threw on ships again.
 	it("a plugin that failed at the start runs nothing: the same set ships again; after a reload that threw, what it says it runs decides", async () => {
 		t.scripts = async () => scriptsWith({ p: "1", q: "1" });
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		const worker = await t.standIn();
 		await worker.next();
 		worker.say("failing");
 		assert.deepEqual(await worker.next(), { event: "failing", scripts: "" });
 		worker.say("ready");
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await stateOf(t.runner, A, (status) => status === "running");
 		assert.deepEqual(await rollout(t), [{ kind: "reloaded", host: "a" }]);
 		assert.deepEqual(await worker.next(), { event: "reload", scripts: "1,1" });
 		assert.deepEqual(await rollout(t), [], "both loaded now");
@@ -483,15 +519,15 @@ describe("the local runner's rollouts", () => {
 	it("clears a crashed session's failure: the route resolves it again and the next start forks", async () => {
 		const { worker } = await ready(t);
 		worker.say("exit");
-		await stateOf(t.runner, "a", (status) => status === "failed");
+		await stateOf(t.runner, A, (status) => status === "failed");
 		await assert.rejects(
-			t.runner.start(Session({ id: "a" }), context),
+			t.runner.start(Session({ session: A }), context),
 			/runner: session a: worker exited \(code 1\)/,
 		);
 		assert.deepEqual(await rollout(t), []);
 		// Recovered, not retried: a stop asked after the crash would stay in force (Astra M1, ERNDL-1295 round 1).
 		assert.deepEqual(t.route, ["recover a: none"]);
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		assert.deepEqual(await (await t.standIn()).next(), { event: "start", scripts: "1" });
 	});
 
@@ -503,7 +539,7 @@ describe("the local runner's rollouts", () => {
 			read.resolve();
 			return failing.promise;
 		};
-		const started = t.runner.start(Session({ id: "a" }), context);
+		const started = t.runner.start(Session({ session: A }), context);
 		await read.promise;
 		t.scripts = async () => scriptsOf("2");
 		const applied = rollout(t);
@@ -532,6 +568,24 @@ describe("the local runner's rollouts", () => {
 	});
 });
 
+describe("the local runner's worker processes", () => {
+	let t: Rig;
+	beforeEach(async () => {
+		t = await rig();
+	});
+	afterEach(() => t.close());
+
+	it("start with Node's compile cache in the Pi's cache directory", async () => {
+		const { worker } = await ready(t);
+		worker.say("cache");
+		assert.deepEqual(
+			await worker.next(),
+			{ event: "cache", scripts: join(t.runtime.cacheDir, "node") },
+			"the workers' compile cache is in the Pi's cache directory",
+		);
+	});
+});
+
 describe("the local runner's stops and exits", () => {
 	let t: Rig;
 	beforeEach(async () => {
@@ -550,11 +604,12 @@ describe("the local runner's stops and exits", () => {
 		await mkdir(join(workers, "gone"), { recursive: true });
 		await mkdir(join(workers, "not a session"), { recursive: true });
 		for (const id of ["", ".", "..", "a/b", "../kept", "kept/.."]) {
-			await assert.rejects(t.runner.remove(id, context), /is no session id/, JSON.stringify(id));
+			// Texts that are no session's id: the refusal this case pins.
+			await assert.rejects(t.runner.remove(ids.session(id), context), /is no session id/, JSON.stringify(id));
 		}
 		assert.deepEqual(t.route, [], "nothing was stopped (the route never suspended)");
 		assert.deepEqual((await t.runner.stored(context)).toSorted(), ["gone", "kept"], "only session ids are listed");
-		await t.runner.remove("gone", context);
+		await t.runner.remove(ids.session("gone"), context);
 		assert.deepEqual((await readdir(workers)).toSorted(), ["kept", "not a session"]);
 		assert.deepEqual(t.route, ["suspend gone: none"]);
 	});
@@ -565,7 +620,7 @@ describe("the local runner's stops and exits", () => {
 		const { context: aborted, cancel } = withCancel(context);
 		cancel(new Error("test: the caller left"));
 		await assert.rejects(t.runner.stored(aborted), /the caller left/);
-		await assert.rejects(t.runner.remove("kept", aborted), /the caller left/);
+		await assert.rejects(t.runner.remove(ids.session("kept"), aborted), /the caller left/);
 		assert.deepEqual(t.route, [], "nothing was stopped");
 		assert.deepEqual(await readdir(workers), ["kept"]);
 	});
@@ -595,7 +650,7 @@ describe("the local runner's stops and exits", () => {
 	// Astra, ERNDL-1250 core round 4: a cancel during the stop waited for the old worker's drain, then deleted.
 	it("lets its caller go at the abort while the worker's stop drains, and deletes nothing after it", async () => {
 		await mkdir(join(t.runtime.dataDir, "workers", "a"), { recursive: true });
-		await ready(t, "a");
+		await ready(t, A);
 		const drained = Promise.withResolvers<void>();
 		const draining = Promise.withResolvers<void>();
 		t.settled = () => {
@@ -604,7 +659,7 @@ describe("the local runner's stops and exits", () => {
 		};
 		try {
 			const { context: own, cancel } = withCancel(context);
-			const removing = t.runner.remove("a", own);
+			const removing = t.runner.remove(A, own);
 			await draining.promise;
 			cancel(new Error("test: the pass was abandoned"));
 			const left = await settledSoon(removing);
@@ -616,7 +671,7 @@ describe("the local runner's stops and exits", () => {
 				() => t.reported,
 				(reported) => reported.includes("exited a"),
 			);
-			await t.runner.stop("a");
+			await t.runner.stop(A);
 			assert.ok((await readdir(join(t.runtime.dataDir, "workers"))).includes("a"));
 		} finally {
 			drained.resolve();
@@ -629,7 +684,7 @@ describe("the local runner's stops and exits", () => {
 		const workers = join(t.runtime.dataDir, "workers");
 		await mkdir(join(workers, "kept"), { recursive: true });
 		const { context: own, cancel } = withCancel(context);
-		const removing = t.runner.remove("kept", own);
+		const removing = t.runner.remove(ids.session("kept"), own);
 		// Before the deletion's step runs: `stop` of an id with no worker is still answering.
 		queueMicrotask(() => cancel(new Error("test: the pass was abandoned")));
 		const result = await removing.then(
@@ -655,8 +710,8 @@ describe("the local runner's stops and exits", () => {
 				() => closed,
 				(done) => done,
 			);
-			assert.equal(t.runner.state().a?.status, "stopping", "not gone while the store has not settled");
-			const next = t.runner.start(Session({ id: "a" }), context);
+			assert.equal(t.runner.state()[A]?.status, "stopping", "not gone while the store has not settled");
+			const next = t.runner.start(Session({ session: A }), context);
 			assert.equal(await settledSoon(next), false, "the next start waits for the exit to count");
 			store.resolve();
 			await next;
@@ -669,24 +724,24 @@ describe("the local runner's stops and exits", () => {
 
 	it("a stop suspends the session before its worker stops, so its holders do not start it again", async () => {
 		await ready(t);
-		await t.runner.stop("a");
+		await t.runner.stop(A);
 		// Before the worker stops, against the start the route may not have settled (the base holds it): the route
 		// resolves the session again only if a retry lifts the stop meanwhile.
 		assert.deepEqual(t.route, ["suspend a: running", "recover a: running"]);
 		assert.deepEqual(t.runner.state(), {});
-		t.runner.retry("a");
+		t.runner.retry(A);
 		assert.deepEqual(t.route, ["suspend a: running", "recover a: running", "retry a: none"]);
 	});
 
 	// ERNDL-1293: the route refuses the link of a session stopped while its worker started (still suspended when the
 	// start returned), and tells the runner before it closes the link.
 	it("a refused link stops its worker cleanly: no crash, no failure", async () => {
-		const started = await t.runner.start(Session({ id: "a" }), context);
+		const started = await t.runner.start(Session({ session: A }), context);
 		await t.standIn();
-		assert.equal(t.runner.state().a?.status, "starting");
+		assert.equal(t.runner.state()[A]?.status, "starting");
 		started.refused();
 		started.link.close();
-		await stateOf(t.runner, "a", (status) => status === undefined);
+		await stateOf(t.runner, A, (status) => status === undefined);
 		assert.deepEqual(t.runner.state(), {});
 	});
 
@@ -694,7 +749,7 @@ describe("the local runner's stops and exits", () => {
 	// the exit: under load the stop came before the exit was seen and armed the kill.
 	it("a stop after the worker exited, while its exit has not counted, arms no kill (Astra S3)", async () => {
 		const { worker } = await ready(t);
-		const pid = pidOf(t.runner, "a");
+		const pid = pidOf(t.runner, A);
 		const store = Promise.withResolvers<void>();
 		// The exit is seen: the runner waits for the store right after it took the exit.
 		const exited = Promise.withResolvers<void>();
@@ -707,7 +762,7 @@ describe("the local runner's stops and exits", () => {
 			await exited.promise;
 			const kill = mock.method(process, "kill");
 			mock.timers.enable({ apis: ["setTimeout"] });
-			const stopped = t.runner.stop("a");
+			const stopped = t.runner.stop(A);
 			mock.timers.tick(GRACE_MS * 2);
 			assert.deepEqual(
 				kill.mock.calls.filter(({ arguments: [target] }) => target === -pid),
@@ -724,12 +779,12 @@ describe("the local runner's stops and exits", () => {
 	// Fable S2, review round 3: a worker that said `closed` and then hung kept its session's next start waiting for ever.
 	it("a worker that said it leaves but stays is killed after the grace, and its session starts again (Astra S7)", async () => {
 		const { worker } = await ready(t);
-		const pid = pidOf(t.runner, "a");
+		const pid = pidOf(t.runner, A);
 		const kill = mock.method(process, "kill");
 		mock.timers.enable({ apis: ["setTimeout"] });
 		worker.say("linger");
-		while (t.runner.state().a?.status !== "stopping") await new Promise((resolve) => setImmediate(resolve));
-		const next = t.runner.start(Session({ id: "a" }), context);
+		while (t.runner.state()[A]?.status !== "stopping") await new Promise((resolve) => setImmediate(resolve));
+		const next = t.runner.start(Session({ session: A }), context);
 		mock.timers.tick(GRACE_MS);
 		assert.equal(kill.mock.calls.filter(({ arguments: [target] }) => target === -pid).length, 1);
 		mock.timers.reset();
@@ -741,26 +796,26 @@ describe("the local runner's stops and exits", () => {
 	it("a worker that said it leaves and exits non-zero (its close failed) crashed", async () => {
 		const { worker } = await ready(t);
 		worker.say("unclosed");
-		assert.deepEqual(await stateOf(t.runner, "a", (status) => status === "failed"), {
+		assert.deepEqual(await stateOf(t.runner, A, (status) => status === "failed"), {
 			status: "failed",
 			reason: "exited (code 1)",
 		});
 	});
 
 	it("a worker that exited by itself leaves nothing of it behind", async () => {
-		const link = new WeakRef((await t.runner.start(Session({ id: "a" }), context)).link);
+		const link = new WeakRef((await t.runner.start(Session({ session: A }), context)).link);
 		const worker = await t.standIn();
 		worker.say("ready");
 		worker.say("idle");
-		await stateOf(t.runner, "a", (status) => status === undefined);
+		await stateOf(t.runner, A, (status) => status === undefined);
 		assert.ok(await collected([link]), "the link is not kept by the session's queue");
 	});
 
-	// Astra B1, review round 3: `p4 stop` kills the workers of a server that does not stop, by these pids.
+	// Astra B1, review round 3: `pi-roam stop` kills the workers of a server that does not stop, by these pids.
 	it("lists the pid of every worker process not exited: running, leaving, also while it closes; none once exited", async () => {
-		const a = await ready(t, "a");
-		const b = await ready(t, "b");
-		const [pa, pb] = [pidOf(t.runner, "a"), pidOf(t.runner, "b")];
+		const a = await ready(t, A);
+		const b = await ready(t, B);
+		const [pa, pb] = [pidOf(t.runner, A), pidOf(t.runner, B)];
 		assert.deepEqual([...t.runner.pids()].sort(), [pa, pb].sort());
 		const store = Promise.withResolvers<void>();
 		const exited = Promise.withResolvers<void>();
@@ -797,19 +852,16 @@ describe("the local runner and a lost link", () => {
 		await t.close();
 	});
 
-	// ERNDL-1061 decision 13: the route's heartbeat (or a protocol error) closes the link; a failure the owner must see.
-	it("a worker whose link the server closes is a crash once it exits, the lost link its reason", async () => {
+	// The route's heartbeat (or a protocol error) closes the link of a worker that stalls: its session starts again.
+	it("a running worker whose link the server closes exits as a lost link: no failure, its next start forks", async () => {
 		const { link } = await ready(t);
 		link.close();
-		assert.deepEqual(await stateOf(t.runner, "a", (status) => status === "failed"), {
-			status: "failed",
-			reason: "its link was lost (closed by the server)",
-		});
+		await ready(t);
 	});
 
-	it("a worker deaf to the server's close of its link is killed after the grace, a crash", async () => {
+	it("a worker deaf to the server's close of its link is killed after the grace, a lost link", async () => {
 		const { worker, link } = await ready(t);
-		const pid = pidOf(t.runner, "a");
+		const pid = pidOf(t.runner, A);
 		worker.say("stubborn");
 		assert.deepEqual(await worker.next(), { event: "stubborn", scripts: "" });
 		const kill = mock.method(process, "kill");
@@ -820,10 +872,142 @@ describe("the local runner and a lost link", () => {
 		mock.timers.reset();
 		kill.mock.restore();
 		process.kill(pid, "SIGKILL");
-		assert.deepEqual(await stateOf(t.runner, "a", (status) => status === "failed"), {
+		await ready(t);
+	});
+
+	// A server that stalls past the worker's heartbeat: the worker closes its link, closes and exits 0.
+	it("a running worker that closes its link and exits 0 exits as a lost link: its next start forks", async () => {
+		const { worker } = await ready(t);
+		worker.say("unlink");
+		await ready(t);
+	});
+
+	it("a worker that closes its link, then exits non-zero, crashed", async () => {
+		const { worker, link } = await ready(t);
+		const closed = Promise.withResolvers<void>();
+		link.onClose(() => closed.resolve());
+		worker.say("drop");
+		await closed.promise;
+		worker.say("exit");
+		assert.deepEqual(await stateOf(t.runner, A, (status) => status === "failed"), {
+			status: "failed",
+			reason: "exited (code 1)",
+		});
+	});
+
+	it("a worker whose link the server closes before it is ready fails its start, the lost link its reason", async () => {
+		const { link } = await t.runner.start(Session({ session: A }), context);
+		await (await t.standIn()).next();
+		link.close();
+		assert.deepEqual(await stateOf(t.runner, A, (status) => status === "failed"), {
 			status: "failed",
 			reason: "its link was lost (closed by the server)",
 		});
+	});
+
+	// Chord's workers' rule: a worker that loses every link fails its session instead of restarting in a loop. The minute
+	// is measured on the monotonic clock: on a stalled server the timer that clears a recovery runs late.
+	it("a second lost link within a minute of the recovery fails the session, the reason named; one a minute later recovers, its clearing timer run or not", async () => {
+		// Whole milliseconds: a fraction would make a minute's difference a hair short of it.
+		let now = 0;
+		mock.method(performance, "now", () => now);
+		(await ready(t)).link.close();
+		const second = await ready(t);
+		now += RECOVERY_MS;
+		second.link.close();
+		const third = await ready(t);
+		now += RECOVERY_MS - 1;
+		third.link.close();
+		await assert.rejects(
+			t.runner.start(Session({ session: A }), context),
+			/worker lost its link \(closed by the server\) again within 60 s of the last$/,
+		);
+		assert.deepEqual(t.runner.state(), {
+			[A]: { status: "failed", reason: "lost its link (closed by the server) again within 60 s of the last" },
+		});
+	});
+
+	it("a rollout a lost link interrupts lists its host failed with the reason, though its session starts again", async () => {
+		const { worker } = await ready(t);
+		worker.say("mute");
+		assert.deepEqual(await worker.next(), { event: "mute", scripts: "" });
+		t.scripts = async () => scriptsOf("2");
+		const applied = t.runner.reload(context);
+		assert.deepEqual(await worker.next(), { event: "reload", scripts: "2" });
+		worker.say("unlink");
+		const { hosts } = await applied;
+		assert.deepEqual(
+			hosts.map((host) => (host.kind === "failed" ? { kind: host.kind, error: String(host.error) } : host)),
+			[{ kind: "failed", error: "ChordError: runner: lost its link (closed by the worker)" }],
+		);
+		await ready(t);
+	});
+
+	// A server's close stops its workers, also one whose loss the runner hears once it closes: nothing is armed for the
+	// runner it retires (no timer keeping it, no "forks again").
+	it("a lost link the runner hears once it closes arms nothing that keeps the runner", async () => {
+		const store = Promise.withResolvers<void>();
+		const exited = Promise.withResolvers<void>();
+		t.settled = () => {
+			exited.resolve();
+			return store.promise;
+		};
+		// A runner of the case's own: the rig keeps its own until the case ends.
+		let runner: LocalRunner | undefined = new LocalRunner(() => t.runtime);
+		(await ready(t, A, runner)).worker.say("unlink");
+		await exited.promise;
+		const closing = runner.close();
+		store.resolve();
+		await closing;
+		const closed = new WeakRef(runner);
+		runner = undefined;
+		assert.ok(await collected([closed]), "the closed runner is kept");
+	});
+
+	// A server's close ends the workers' links and the runner's object in one step, then closes the natives one by one: a
+	// worker whose link it ended may exit before the runner's close. That exit is the close's, never a lost link.
+	it("a lost link heard after the runner's end, before its close, is the close's: nothing reported, nothing armed", async () => {
+		const lines: string[] = [];
+		mock.method(console, "error", (...args: unknown[]) => void lines.push(args.map(String).join(" ")));
+		const exited = Promise.withResolvers<void>();
+		t.settled = async () => exited.resolve();
+		const { link } = await ready(t);
+		const end = new AbortController();
+		t.runner.endsWith(end.signal);
+		end.abort();
+		await assert.rejects(t.runner.start(Session({ session: B }), context), /runner: closed/);
+		link.close();
+		await exited.promise;
+		// The exit counts in the microtasks after the store settled: all run before the next turn.
+		await new Promise((resolve) => setImmediate(resolve));
+		// `#lost` reports whenever it arms a recovery: no line, nothing armed.
+		assert.deepEqual(lines, [], "nothing reported");
+		assert.deepEqual(t.runner.state(), {}, "no failure");
+		await t.runner.close();
+		assert.deepEqual(lines, [], "nothing reported at the close");
+	});
+
+	// A server's close ends the route's context, each start's, before it closes the workers' links: that close is a stop,
+	// before `ready` too, and a worker's own close failing (a non-zero exit) is still a crash.
+	it("a link the server closes after the start's context ended is a stop, starting or running: nothing reported, no failure", async () => {
+		const lines: string[] = [];
+		mock.method(console, "error", (...args: unknown[]) => void lines.push(args.map(String).join(" ")));
+		for (const session of [A, B]) {
+			const { context: start, cancel } = withCancel(context);
+			const { link } = await t.runner.start(Session({ session }), start);
+			const worker = await t.standIn();
+			await worker.next();
+			if (session === B) {
+				worker.say("ready");
+				await stateOf(t.runner, session, (status) => status === "running");
+			}
+			cancel();
+			link.close();
+			// Its exit counted: no worker, or a failure.
+			await stateOf(t.runner, session, (status) => status === undefined || status === "failed");
+		}
+		assert.deepEqual(lines, [], "nothing reported");
+		assert.deepEqual(t.runner.state(), {}, "no failure");
 	});
 
 	// clean-runner round 6 (Opus M1): a server's close closes the links before the runner stops its workers; the stop
@@ -834,8 +1018,8 @@ describe("the local runner and a lost link", () => {
 		assert.deepEqual(await worker.next(), { event: "stubborn", scripts: "" });
 		mock.timers.enable({ apis: ["setTimeout"] });
 		link.close();
-		const stopped = t.runner.stop("a");
-		assert.equal(t.runner.state().a?.status, "stopping");
+		const stopped = t.runner.stop(A);
+		assert.equal(t.runner.state()[A]?.status, "stopping");
 		// The one grace the lost link armed kills it; the stop asked before that makes the kill its stop.
 		mock.timers.tick(GRACE_MS);
 		mock.timers.reset();
@@ -845,9 +1029,9 @@ describe("the local runner and a lost link", () => {
 
 	// clean-runner round 6 (Astra M2): a worker that dropped its IPC channel and hung stayed listed as running, and a
 	// start queued behind it waited for ever.
-	it("a worker that closes its link and lives on is killed after the grace, and a start queued behind it settles", async () => {
+	it("a worker that closes its link and lives on is killed after the grace, and a start queued behind it forks", async () => {
 		const { worker, link } = await ready(t);
-		const pid = pidOf(t.runner, "a");
+		const pid = pidOf(t.runner, A);
 		const closed = Promise.withResolvers<void>();
 		link.onClose(() => closed.resolve());
 		const kill = mock.method(process, "kill");
@@ -855,14 +1039,15 @@ describe("the local runner and a lost link", () => {
 		worker.say("drop");
 		await closed.promise;
 		assert.ok(t.runner.pids().includes(pid), "it lives on");
-		const next = t.runner.start(Session({ id: "a" }), context);
-		next.catch(() => {});
+		const next = t.runner.start(Session({ session: A }), context);
 		mock.timers.tick(GRACE_MS);
 		assert.equal(kill.mock.calls.filter(({ arguments: [target] }) => target === -pid).length, 1);
 		mock.timers.reset();
 		kill.mock.restore();
 		process.kill(pid, "SIGKILL");
-		await assert.rejects(next, /its link closed and it did not exit within 5 s/);
+		// A lost link: the start queued behind it forks the session's next worker.
+		await next;
+		assert.deepEqual((await (await t.standIn()).next()).event, "start");
 	});
 
 	// clean-runner round 6 (Astra M1): the exit's cleanup closed the link before it marked the exit, and a close told
@@ -870,7 +1055,7 @@ describe("the local runner and a lost link", () => {
 	// keeps its channel open, so the exit, not the channel's close, comes first, as with a link-adapting bridge.
 	it("an exit with its channel still open arms no kill, nor does a close of the link after it", async () => {
 		const { worker, link } = await ready(t);
-		const pid = pidOf(t.runner, "a");
+		const pid = pidOf(t.runner, A);
 		const store = Promise.withResolvers<void>();
 		const exited = Promise.withResolvers<void>();
 		t.settled = () => {
@@ -917,20 +1102,20 @@ describe("the local runner's close", () => {
 			asked.resolve();
 			return scripts.promise;
 		};
-		const started = t.runner.start(Session({ id: "a" }), context);
+		const started = t.runner.start(Session({ session: A }), context);
 		await asked.promise;
 		await t.runner.close();
 		scripts.resolve(scriptsOf("1"));
 		await assert.rejects(started, /runner: closed/);
 		assert.deepEqual(t.runner.state(), {});
-		await assert.rejects(t.runner.start(Session({ id: "b" }), context), /runner: closed/);
+		await assert.rejects(t.runner.start(Session({ session: B }), context), /runner: closed/);
 	});
 
 	it("a close stops a worker that no longer answers while a start waits for its exit, and forks nothing (Sol B2, Astra S7)", async () => {
 		const { worker } = await ready(t);
 		worker.say("stubborn");
 		// As the route resolves again after it lost the worker's link: the start waits for that worker's exit.
-		const replacement = t.runner.start(Session({ id: "a" }), context);
+		const replacement = t.runner.start(Session({ session: A }), context);
 		replacement.catch(() => {});
 		await new Promise((resolve) => setImmediate(resolve));
 		mock.timers.enable({ apis: ["setTimeout"] });
@@ -945,7 +1130,7 @@ describe("the local runner's close", () => {
 	it("a close has the route recover a session that crashed here, for the next runner", async () => {
 		const { worker } = await ready(t);
 		worker.say("exit");
-		await stateOf(t.runner, "a", (status) => status === "failed");
+		await stateOf(t.runner, A, (status) => status === "failed");
 		await t.runner.close();
 		// Asked while this runner still lists the failure: the route resolves it again on the next runner.
 		assert.deepEqual(t.route, ["recover a: failed"]);
@@ -953,7 +1138,7 @@ describe("the local runner's close", () => {
 
 	// Astra M1, ERNDL-1295 round 1: the close retried the route, which lifted a stop in force.
 	it("a close stops a worker not ready yet and has the route recover its session for the next runner, a stop kept", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		await (await t.standIn()).next();
 		await t.runner.close();
 		// Asked before the stop: held by the base against the start the route has not settled.
@@ -974,10 +1159,10 @@ describe("the local runner with the real worker", () => {
 	});
 
 	it("stops every worker it runs when it closes, and none of them counts as failed", async () => {
-		for (const id of ["a", "b"]) await t.runner.start(Session({ id }), context);
+		for (const session of [A, B]) await t.runner.start(Session({ session }), context);
 		const pids: number[] = [];
-		for (const id of ["a", "b"]) {
-			const state = await stateOf(t.runner, id, (status) => status === "running");
+		for (const session of [A, B]) {
+			const state = await stateOf(t.runner, session, (status) => status === "running");
 			pids.push(state?.status === "running" ? state.pid : assert.fail(JSON.stringify(state)));
 		}
 		await t.runner.close();
@@ -985,29 +1170,42 @@ describe("the local runner with the real worker", () => {
 		for (const pid of pids) assert.throws(() => process.kill(pid, 0), "the worker process is gone");
 	});
 
+	// Node disconnects a channel only once the message it began to read arrived whole: a worker whose own host closed
+	// its link (its heartbeat; here a protocol error) while a stalled server left a message half written got no
+	// `disconnect`, and lived on. The fixture's worker gets none either.
+	it("a worker whose own host closes its link exits though no disconnect comes: a lost link", async () => {
+		t.scripts = async () => only(await workerScripts(WORKERS, context), "silent-channel");
+		const { link } = await t.runner.start(Session({ session: A }), context);
+		await stateOf(t.runner, A, (status) => status === "running");
+		// No frame: the worker's host closes the link.
+		link.send(new Uint8Array([0xff, 0xff, 0xff, 0xff]));
+		await stateOf(t.runner, A, (status) => status === undefined);
+		assert.deepEqual(t.runner.state(), {}, "a lost link: no failure");
+	});
+
 	it("a session's next worker waits for the previous one's lock, and says so when it times out (D2, Opus N4)", async () => {
-		await t.runner.start(Session({ id: "a" }), context);
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await t.runner.start(Session({ session: A }), context);
+		await stateOf(t.runner, A, (status) => status === "running");
 		// A successor on the same data directory, as after a server's crash: the first runner's worker still runs.
 		const successor = new LocalRunner(() => t.runtime);
 		const next = new LocalRunner(() => t.runtime);
 		try {
 			// Before the fork: its start timer is on these timers.
 			mock.timers.enable({ apis: ["setTimeout"] });
-			await successor.start(Session({ id: "a" }), context);
+			await successor.start(Session({ session: A }), context);
 			// Turns, not timers (they are mocked): it forked and waits for the lock.
-			await turnsUntil(() => successor.state().a?.status === "starting");
-			assert.deepEqual(Object.keys(successor.state().a ?? {}).sort(), ["pid", "status", "waiting"]);
+			await turnsUntil(() => successor.state()[A]?.status === "starting");
+			assert.deepEqual(Object.keys(successor.state()[A] ?? {}).sort(), ["pid", "status", "waiting"]);
 			mock.timers.tick(START_MS);
 			mock.timers.reset();
-			const failed = await stateOf(successor, "a", (status) => status === "failed");
+			const failed = await stateOf(successor, A, (status) => status === "failed");
 			assert.match(
 				failed?.status === "failed" ? failed.reason : "",
 				/^did not start within 60 s: the session's previous worker still holds the session's lock/,
 			);
-			await next.start(Session({ id: "a" }), context);
-			await t.runner.stop("a");
-			await stateOf(next, "a", (status) => status === "running");
+			await next.start(Session({ session: A }), context);
+			await t.runner.stop(A);
+			await stateOf(next, A, (status) => status === "running");
 		} finally {
 			mock.timers.reset();
 			await successor.close();
@@ -1020,54 +1218,32 @@ describe("the local runner with the real worker", () => {
 		const dir = join(t.runtime.dataDir, "workers", "a");
 		const holder = await processLock(`p4-session:${dir}`, context);
 		try {
-			await t.runner.start(Session({ id: "a" }), context);
+			await t.runner.start(Session({ session: A }), context);
 			assert.deepEqual(await eventually(() => readdir(dir)), [], "no store while the lock is held");
-			const { pid } = t.runner.state().a as { readonly pid: number };
-			assert.deepEqual(t.runner.state().a, { status: "starting", pid, waiting: "lock" });
+			const { pid } = t.runner.state()[A] as { readonly pid: number };
+			assert.deepEqual(t.runner.state()[A], { status: "starting", pid, waiting: "lock" });
 		} finally {
 			await holder.release();
 		}
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await stateOf(t.runner, A, (status) => status === "running");
 		assert.ok((await readdir(dir)).includes("store.sqlite"));
-	});
-
-	it("clears a lock file a killed worker left where the lock is a file (macOS, the BSDs) before it forks", async (c) => {
-		const name = `p4-session:${join(t.runtime.dataDir, "workers", "a")}`;
-		// Chord's file lock for `name`, left by a holder killed at once.
-		const file = join(tmpdir(), `${lockName(name)}.sock`);
-		const holder = spawn(process.execPath, [
-			"-e",
-			`require("node:net").createServer().listen(${JSON.stringify(file)}, () => process.kill(process.pid, "SIGKILL"))`,
-		]);
-		await new Promise((resolve) => holder.once("exit", resolve));
-		c.after(() => rm(file, { force: true }));
-		assert.ok((await readdir(tmpdir())).includes(basename(file)), "the stale file is there");
-		// The server's side as on macOS: the runner's clear looks for the file (the worker, on Linux, takes its own lock).
-		const platform = Object.getOwnPropertyDescriptor(process, "platform");
-		Object.defineProperty(process, "platform", { value: "darwin" });
-		try {
-			await t.runner.start(Session({ id: "a" }), context);
-		} finally {
-			if (platform !== undefined) Object.defineProperty(process, "platform", platform);
-		}
-		assert.ok(!(await readdir(tmpdir())).includes(basename(file)), "the runner cleared it");
 	});
 
 	it("a worker that holds the session's lock but is not ready in time fails with its start time alone", async () => {
 		// A worker plugin that blocks its worker for good while it is evaluated: once the worker took the lock (and said
 		// so) and opened its store.
-		const frozen = only(await workerScripts(WORKERS, context), "p4-runner-test-frozen");
+		const frozen = only(await workerScripts(WORKERS, context), "frozen");
 		t.scripts = async () => frozen;
 		mock.timers.enable({ apis: ["setTimeout"] });
-		await t.runner.start(Session({ id: "a" }), context);
+		await t.runner.start(Session({ session: A }), context);
 		// Turns, not timers (they are mocked): until the runner read the worker's `locked` (it no longer waits for the lock).
 		await turnsUntil(() => {
-			const state = t.runner.state().a;
+			const state = t.runner.state()[A];
 			return state?.status === "starting" && state.waiting === undefined;
 		});
 		mock.timers.tick(START_MS);
 		mock.timers.reset();
-		assert.deepEqual(await stateOf(t.runner, "a", (status) => status === "failed"), {
+		assert.deepEqual(await stateOf(t.runner, A, (status) => status === "failed"), {
 			status: "failed",
 			reason: "did not start within 60 s",
 		});
@@ -1076,11 +1252,11 @@ describe("the local runner with the real worker", () => {
 	// Astra B4, Opus S4 and Fable S3, review round 3 (Opus round 2 M7): dropping the store's close passed every test.
 	it("closes its host, then its store, before it exits: the process stays while its closes run", async () => {
 		await gatedWorker(t);
-		const stopping = t.runner.stop("a");
+		const stopping = t.runner.stop(A);
 		const closing = await Promise.race([t.standIn(), stopping.then(() => undefined)]);
 		assert.ok(closing !== undefined, "it exited without closing its host");
 		assert.deepEqual(await closing.next(), { event: "closing", scripts: "" });
-		assert.equal(t.runner.state().a?.status, "stopping", "its exit has not come");
+		assert.equal(t.runner.state()[A]?.status, "stopping", "its exit has not come");
 		closing.say("go");
 		await stopping;
 		assert.deepEqual(t.runner.state(), {}, "a clean exit");
@@ -1090,47 +1266,50 @@ describe("the local runner with the real worker", () => {
 	// Astra B4, review round 3: a host's close that threw skipped the store's close and still exited 0.
 	it("closes its store also when its host's close fails, then exits non-zero: its session failed", async () => {
 		await gatedWorker(t);
-		const stopping = t.runner.stop("a");
+		const stopping = t.runner.stop(A);
 		const closing = await Promise.race([t.standIn(), stopping.then(() => undefined)]);
 		assert.ok(closing !== undefined, "it exited without closing its host");
 		assert.deepEqual(await closing.next(), { event: "closing", scripts: "" });
 		closing.say("fail");
 		await stopping;
-		assert.deepEqual(t.runner.state().a, { status: "failed", reason: "exited (code 1)" });
+		assert.deepEqual(t.runner.state()[A], { status: "failed", reason: "exited (code 1)" });
 		assert.equal(await storeClosed(t), true, "its store was closed");
 	});
 
-	// Fable S3, review round 3: dropping the worker's forced exit passed every test.
-	it("exits within its forced exit when its close does not finish, before the runner's kill, as a crash", async () => {
+	// The real worker's forced exit (FORCED_EXIT_MS), with its host close held until the process exits.
+	it("exits within its forced exit when its close does not finish, before the runner's kill, as a crash (slow)", async () => {
 		await gatedWorker(t);
 		const began = Date.now();
-		const stopping = t.runner.stop("a");
+		const stopping = t.runner.stop(A);
 		// The close says it began and is never answered.
 		const closing = await t.standIn();
 		assert.deepEqual(await closing.next(), { event: "closing", scripts: "" });
 		await stopping;
 		assert.ok(Date.now() - began < GRACE_MS, `gone after ${Date.now() - began} ms, not killed after the grace`);
 		assert.ok(Date.now() - began >= FORCED_EXIT_MS - 100);
-		assert.deepEqual(t.runner.state().a, { status: "failed", reason: "exited (code 1)" });
+		assert.deepEqual(t.runner.state()[A], { status: "failed", reason: "exited (code 1)" });
 	});
-	it("an ending worker takes no reload while its end's step runs, then stops: a rollout finds it stopped", async () => {
-		const ending = only(await workerScripts(WORKERS, context), "p4-runner-test-ending");
+	it("an ending worker takes no reload while its end's step runs, answering at once: a rollout finds it stopped", async () => {
+		const ending = only(await workerScripts(WORKERS, context), "ending");
 		t.scripts = async () => ending;
-		await t.runner.start(Session({ id: "a" }), context);
-		await stateOf(t.runner, "a", (status) => status === "running");
+		await t.runner.start(Session({ session: A }), context);
+		await stateOf(t.runner, A, (status) => status === "running");
 		const worker = await t.standIn();
 		assert.deepEqual(await worker.next(), { event: "started", scripts: "" });
 		worker.say("end");
 		assert.deepEqual(await worker.next(), { event: "ending", scripts: "" });
-		// A changed set while it ends (the gated plugin added): the reload reaches the process, which answers none, and
-		// the rollout settles with its exit.
-		const gated = only(await workerScripts(WORKERS, context), "p4-runner-test-gated");
+		// A changed set while it ends (the gated plugin added): the reload reaches the process, which answers that it ends
+		// at once, its end's step still running, so the rollout finds it stopped without waiting for its exit.
+		const gated = only(await workerScripts(WORKERS, context), "gated");
 		t.scripts = async () => [...ending, ...gated];
 		const shipping = rollout(t);
 		assert.deepEqual(await worker.next(), { event: "reload", scripts: "" });
-		worker.say("go");
 		assert.deepEqual(await shipping, [{ kind: "stopped", host: "a" }]);
-		assert.deepEqual(t.runner.state(), {}, "a clean exit");
+		worker.say("go");
+		await eventually(
+			() => t.runner.state(),
+			(state) => Object.keys(state).length === 0,
+		);
 		assert.equal(await storeClosed(t), true, "its store was closed");
 	});
 
@@ -1138,21 +1317,21 @@ describe("the local runner with the real worker", () => {
 	// ran under the reload's teardown context, and the runner's idle stop saw the ending worker idle: each stopped the
 	// worker before the join, which then exited 1 at the forced exit, its log left. (The native close deadline cutting a
 	// caller's wait short is the sessions worker test's linked case, with a short deadline.)
-	it("an end during a reload's Durable close waits for its join past the forced exit and the idle time", async () => {
+	// The join deliberately outlasts both FORCED_EXIT_MS and this worker's IDLE_MS.
+	it("an end during a reload's Durable close waits for its join past the forced exit and the idle time (slow)", async () => {
 		const own = await rig(WORKER, IDLE_MS);
 		try {
-			const built = await workerScripts(fileURLToPath(new URL("../../", import.meta.url)), context);
+			const built = await workerScripts(fileURLToPath(new URL("../../", import.meta.url)), context, "earendil");
 			const fixtures = await workerScripts(WORKERS, context);
 			const plugins = [
-				...only(built, "@earendil-works/p4-runner"),
-				...only(built, "@earendil-works/p4-things"),
-				...only(built, "@earendil-works/p4-harness"),
-				...only(fixtures, "p4-runner-test-joining"),
-				...only(fixtures, "p4-runner-test-ending"),
+				...only(built, "runner"),
+				...only(built, "harness"),
+				...only(fixtures, "joining"),
+				...only(fixtures, "ending"),
 			];
 			own.scripts = async () => plugins;
-			await own.runner.start(Session({ id: "a" }), context);
-			await stateOf(own.runner, "a", (status) => status === "running");
+			await own.runner.start(Session({ session: A }), context);
+			await stateOf(own.runner, A, (status) => status === "running");
 			const gates = new Map<string, StandIn>();
 			for (let i = 0; i < 2; i++) {
 				const gate = await own.standIn();
@@ -1164,7 +1343,7 @@ describe("the local runner with the real worker", () => {
 			// joins the task, which holds its cleanup.
 			own.scripts = async () =>
 				plugins.map((script) => {
-					if (script.plugin.name !== "@earendil-works/p4-harness" || script.built.kind !== "script") return script;
+					if (script.plugin.name !== "harness" || script.built.kind !== "script") return script;
 					const source = `${script.built.source}\n// a revision\n`;
 					const digest = createHash("sha256").update(source).digest("hex");
 					return { ...script, built: { ...script.built, source, digest } };
@@ -1177,15 +1356,17 @@ describe("the local runner with the real worker", () => {
 			// The join outlasts the worker's forced exit (3 s) and its idle time (1 s): a stop before the join would exit
 			// 1 at the forced exit, its log left. Its end waits for the join instead, so the worker still runs.
 			await new Promise((resolve) => setTimeout(resolve, FORCED_EXIT_MS + 1500));
-			assert.equal(own.runner.state().a?.status, "running");
+			assert.equal(own.runner.state()[A]?.status, "running");
 			task.say("go");
 			await shipping;
-			await stateOf(own.runner, "a", (status) => status === undefined);
+			await stateOf(own.runner, A, (status) => status === undefined);
 			assert.equal(await storeClosed(own), true, "a clean exit: its store was closed");
 			// Frozen, not ended: the close wrote the task back as pending for the session's next worker.
 			const db = new DatabaseSync(join(own.runtime.dataDir, "workers", "a", "store.sqlite"), { readOnly: true });
 			try {
-				const row = db.prepare(`SELECT status FROM "harness:tasks" WHERE kind = ?`).get("runner-test.joining");
+				const row = db
+					.prepare(`SELECT status FROM "pi.harness.durable:tasks" WHERE kind = ?`)
+					.get("p4-runner-test-joining.joining");
 				assert.deepEqual({ ...row }, { status: "pending" });
 			} finally {
 				db.close();
@@ -1200,10 +1381,10 @@ describe("the local runner with the real worker", () => {
  * Session `a`'s real worker running the gated fixture plugin (`workers/gated`), whose close waits for the test's word.
  */
 async function gatedWorker(t: Rig): Promise<void> {
-	const gated = only(await workerScripts(WORKERS, context), "p4-runner-test-gated");
+	const gated = only(await workerScripts(WORKERS, context), "gated");
 	t.scripts = async () => gated;
-	await t.runner.start(Session({ id: "a" }), context);
-	await stateOf(t.runner, "a", (status) => status === "running");
+	await t.runner.start(Session({ session: A }), context);
+	await stateOf(t.runner, A, (status) => status === "running");
 }
 
 /**

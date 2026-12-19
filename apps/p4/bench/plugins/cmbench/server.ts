@@ -1,5 +1,5 @@
 // The code-mode bench on the server (see `contract.ts`): commands over the data directory's socket for a launched
-// `p4 server`: `cmbench.start` starts the worker of a new session (held by the server until it closes) and answers
+// `pi-roam server`: `cmbench.start` starts the worker of a new session (held by the server until it closes) and answers
 // once its harness resumed, with its session and pid; `cmbench.first` has every held worker run its first script,
 // which calls a tool, answering each one's times to that call and to settled; `cmbench.script` has every held worker
 // run one short script, failing when one failed; `cmbench.spin-1`, `cmbench.spin-3`, `cmbench.wait-1` and
@@ -7,9 +7,23 @@
 // `cmbench.stop` ends them; `cmbench.ping` has every held worker ask another conversation for a plain answer, and
 // answers how long each took.
 
-import { BACKGROUND_CONTEXT, contribute, defineFacet, type Reference, until } from "@earendil-works/p4/v1";
-import { ServerCommands, ServerRuntime } from "@earendil-works/p4/v1/server";
+import {
+	BACKGROUND_CONTEXT,
+	type Context,
+	contribute,
+	defineFacet,
+	type Host,
+	type P4Principal,
+	type Reference,
+	type SessionId,
+	type Source,
+	sessionOf,
+	until,
+} from "@earendil-works/p4/v1";
+import { makeWorkspace, ServerCommands, ServerRuntime, Things } from "@earendil-works/p4/v1/server";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import { CmBench } from "./contract.ts";
+import { cmbenchPlugin } from "./plugin.ts";
 
 /** The short script `cmbench.script` runs: a little computation, no call; and its whole output, what it returns. */
 const SHORT = { code: "return [1, 2, 3].map((n) => n * 2).join(',');", value: "2,4,6" };
@@ -28,7 +42,9 @@ export default defineFacet((host) => {
 		self.contribute(ServerCommands, {
 			name: "cmbench.start",
 			run: async (ctx) => {
-				const session = `cmbench-${held.length + 1}`;
+				// A real session (its workspace, its agent thing and its own agents' row): its worker's harness gives parts
+				// only the session's objects, live.
+				const session = await benchSession(runtime.value.host, `cmbench ${held.length + 1}`, ctx);
 				// Held past the command's answer, until this object ends.
 				const bench = runtime.value.host.hold(CmBench, { session }, BACKGROUND_CONTEXT);
 				held.push(bench);
@@ -83,3 +99,16 @@ export default defineFacet((host) => {
 		});
 	});
 });
+
+/** Who makes the bench's sessions. */
+const BY: Source = { kind: "plugin", plugin: cmbenchPlugin.name };
+
+/** Makes session `name` right below Pi on the server's `host` as the bench plugin; its id. */
+function benchSession(host: Host<P4Principal>, name: string, context: Context): Promise<SessionId> {
+	return host.root(async (ctx) => {
+		const things = await ctx.get(Things, {});
+		const pi = await things.pi({}, ctx);
+		const made = await makeWorkspace(things, SessionWorkspace, { workspace: pi, name, input: {}, by: BY }, ctx);
+		return sessionOf(made.workspace);
+	}, context);
+}

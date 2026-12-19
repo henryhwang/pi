@@ -1,23 +1,23 @@
-// Where backups go: the target types (`BackupTargets`), a registry other plugins may contribute to: each target type
-// names itself, the schema of its settings and how to open a target with them; the backup store keeps the owner's
-// choice as `{ type, settings }` (`TargetChoice`), the settings opaque to it, and opens it through `openChoice`. A
-// folder on one of the Pi's machines is the first target type, Radius the next (ERNDL-1161: then revisited as kinds,
-// a credential being a thing's secret, target §15); any storage after it. Here while only this plugin reads it: it
-// moves to `contract.server.ts`, promised through `/v1/server`, with the first other plugin that contributes one.
+// Where backups go: the target types (`BackupTargets`), a registry other plugins may contribute to.
+// The backup store keeps the owner's choice as `{ type, settings }`, the settings opaque to it. Here while only this
+// plugin contributes: it moves to the plugin's `contract.server.ts` (`/v1/server/backup`) with the first other plugin
+// that contributes one.
 
 import {
 	type Context,
 	checkValue,
-	defineRegistry,
 	type FacetHost,
 	type MessageData,
 	type P4Principal,
 	type Schema,
+	type SessionId,
 	type TableItem,
 } from "@earendil-works/p4/v1";
 import type { SessionSyncStore } from "@earendil-works/p4/v1/server";
 import type { TargetChoice } from "./contract.ts";
 import { messages } from "./messages.ts";
+import type { DeviceId } from "./own.ts";
+import { backupPlugin } from "./plugin.ts";
 
 /**
  * An open target: where sync writes a store's slots, this Pi as the slots name it, and the deletion of a session's
@@ -25,23 +25,24 @@ import { messages } from "./messages.ts";
  */
 export type OpenTarget = {
 	readonly remote: SessionSyncStore;
-	readonly device: string;
+	readonly device: DeviceId;
 	/**
 	 * Deletes session `session`'s backup (its slots, snapshots and metadata); nothing when there is none. Its copies
 	 * (`<session>.<id>`: another Pi's version of it) stay.
 	 */
-	deleteSession(session: string, context: Context): Promise<void>;
+	deleteSession(session: SessionId, context: Context): Promise<void>;
 	/** Ends what the open started (a connection); nothing for a folder. */
 	close(context: Context): Promise<void>;
 };
 
 /**
- * What opening a target gave: the target; or why not, as the owner reads it. `unreachable`: it may work later (another
- * machine asleep, a drive unplugged, the network down): retried by itself. `invalid`: it cannot work until the owner
- * changes it (a path that is a file, a target inside the Pi's own data).
+ * What opening a target gave: the target with its settings as a choice stores them (what the page cannot know added:
+ * Radius' organization; a folder placed on its machine), from that one open; or why not, as the owner reads it.
+ * `unreachable`: it may work later (another machine asleep, a drive unplugged, the network down): retried by itself.
+ * `invalid`: it cannot work until the owner changes it (a path that is a file, a target inside the Pi's own data).
  */
 export type Opened =
-	| { readonly kind: "open"; readonly target: OpenTarget }
+	| { readonly kind: "open"; readonly target: OpenTarget; readonly settings: unknown }
 	| { readonly kind: "unreachable"; readonly message: MessageData }
 	| { readonly kind: "invalid"; readonly message: MessageData };
 
@@ -62,9 +63,10 @@ export type BackupTargetType = {
 };
 
 /** The target types, by name: plugins contribute them (the first by plugin name wins a name). */
-export const BackupTargets = defineRegistry<BackupTargetType, ReadonlyMap<string, TableItem<BackupTargetType>>>(
-	"backup.targets",
-	{ version: 1 },
+export const BackupTargets = backupPlugin.registry<BackupTargetType, ReadonlyMap<string, TableItem<BackupTargetType>>>(
+	"targets",
+	// 2: `open` answers the settings a choice stores: one open places them and checks them.
+	{ version: 2 },
 );
 
 /** Serves `BackupTargets` on `host`: the first by plugin name wins a target type's name. */

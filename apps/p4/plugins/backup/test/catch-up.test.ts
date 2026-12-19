@@ -1,7 +1,8 @@
 // The backup's catch-up (`catch-up.ts`), plugin tier (a real worker uploading is in `e2e.test.ts`):
-// - which sessions are pending: every live one, page by page in id order, until its worker reports `synced` for the
-//   current target (through `SessionBackup`, the door); an archived one is skipped (no route starts its worker), and
-//   pending again once restored; none without a target; a new target makes them pending again;
+// - which sessions are pending: every live one, walked through the server's Selection of live sessions a page at a
+//   time in id order, each once (more than one page; sessions made during the walk too), until its worker reports
+//   `synced` for the current target (through `SessionBackup`, the door); an archived one is no row (no route starts
+//   its worker), and pending again once restored; none without a target; a new target makes them pending again;
 // - a session that fails waits 30 minutes, then twice as long each time, at most a day; failing for 7 days it is given
 //   up and its backup state is `stopped` (`catch_up_failed`); a `synced` catches it up again;
 // - the wait for a session's report ends on a settled state, not on `uploading`, and with its context;
@@ -13,13 +14,40 @@
 // - a run: with backup on and a target, it waits for each due session's worker.
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it, mock } from "node:test";
-import { type Context, BACKGROUND_CONTEXT as context, withCancel } from "@earendil-works/p4/v1";
-import { ServerRuntime } from "@earendil-works/p4/v1/server";
+import {
+	arr,
+	bool,
+	type Context,
+	BACKGROUND_CONTEXT as context,
+	createHost,
+	defineFacet,
+	type Facet,
+	type Host,
+	int,
+	method,
+	NO_TIME,
+	obj,
+	openStore,
+	type P4Principal,
+	type Problem,
+	Server,
+	type SessionId,
+	sqliteBackend,
+	str,
+	withCancel,
+} from "@earendil-works/p4/v1";
+import { callerKey, openNodeSqliteDatabase, ServerRuntime } from "@earendil-works/p4/v1/server";
+import { ids, thingsStore } from "@earendil-works/p4/v1/testing";
 import { eventually } from "../../../test/until.ts";
-import { ThingsStore } from "../../things/contract.server.ts";
-import { CatchUp, holdWorker, type WorkerHold } from "../catch-up.ts";
-import { type BackupStatus, SessionBackup } from "../contract.ts";
+import { CatchUp, CaughtUp, CaughtUpV1, holdWorker, type WorkerHold, walkLiveSessions } from "../catch-up.ts";
+import type { BackupStatus, BackupTargetId } from "../contract.ts";
+import { messages, stoppedMessage } from "../messages.ts";
+import { SessionBackup } from "../own.ts";
+import { backupPlugin } from "../plugin.ts";
 import { BackupStore } from "../store.ts";
 import {
 	archive,
@@ -33,34 +61,55 @@ import {
 } from "./backup-world.ts";
 
 /** The sessions a test makes: `a` and `b` live, `c` archived. */
-type Sessions = { readonly a: string; readonly b: string; readonly c: string };
+type Sessions = { readonly a: SessionId; readonly b: SessionId; readonly c: SessionId };
 
 /**
  * Runs `test` with sessions `a`, `b` and `c` (archived) and a folder target chosen; backup itself is off by default.
  */
-async function withSessions(test: (world: BackupWorld, s: Sessions, target: string) => Promise<void>): Promise<void> {
+async function withSessions(
+	test: (world: BackupWorld, s: Sessions, target: BackupTargetId) => Promise<void>,
+): Promise<void> {
 	await withBackup(async (world) => {
 		const s = { a: await newSession(world, "a"), b: await newSession(world, "b"), c: await newSession(world, "c") };
 		await archive(world, s.c);
 		await setTarget(world, folderChoice(world));
-		await test(world, s, (await targetOf(world))!.id);
+		await test(world, s, (await targetOf(world))!.target);
 	});
 }
 
-/** What the catch-up has pending over every page, the due and given-up sessions sorted. */
-async function pending({ t }: BackupWorld) {
+/**
+ * Walks the live sessions as the catch-up does (`walkLiveSessions`), failing at once when a session is handed over
+ * twice (the walk would hand it over forever).
+ */
+function walk(world: BackupWorld, page: (sessions: SessionId[]) => Promise<boolean>): Promise<void> {
+	const seen = new Set<SessionId>();
+	return walkLiveSessions(
+		world.t.host,
+		(sessions) => {
+			for (const session of sessions) {
+				assert.ok(!seen.has(session), "no session handed over twice");
+				seen.add(session);
+			}
+			return page(sessions);
+		},
+		context,
+	);
+}
+
+/** What the catch-up has pending over every page of its walk, the due and given-up sessions sorted. */
+async function pending(world: BackupWorld) {
+	const { t } = world;
 	const catchUp = await t.host.get(CatchUp, {}, context);
-	const due: string[] = [];
-	const givenUp: string[] = [];
+	const due: SessionId[] = [];
+	const givenUp: SessionId[] = [];
 	let waiting = 0;
-	let after: string | undefined;
-	do {
-		const page = await catchUp.pending(after === undefined ? {} : { after }, context);
+	await walk(world, async (sessions) => {
+		const page = await catchUp.pending({ sessions }, context);
 		due.push(...page.due);
 		givenUp.push(...page.givenUp);
 		waiting += page.waiting;
-		after = page.next ?? undefined;
-	} while (after !== undefined);
+		return true;
+	});
 	return { due: due.sort(), waiting, givenUp: givenUp.sort() };
 }
 
@@ -68,11 +117,11 @@ async function pending({ t }: BackupWorld) {
 const sorted = (...ids: string[]) => ids.sort();
 
 /** Session `session`'s worker reports `state`, for `target` when given, through the door. */
-async function report({ t }: BackupWorld, session: string, state: BackupStatus["state"], target?: string) {
+async function report({ t }: BackupWorld, session: SessionId, state: BackupStatus["state"], target?: BackupTargetId) {
 	await t.root(
 		async (ctx) =>
 			(await ctx.get(SessionBackup, {})).report(
-				{ status: { state, at: 1 }, ...(target === undefined ? {} : { target }) },
+				{ status: { state, reportedAt: ids.epochMs(1) }, ...(target === undefined ? {} : { target }) },
 				ctx,
 			),
 		context,
@@ -81,16 +130,26 @@ async function report({ t }: BackupWorld, session: string, state: BackupStatus["
 }
 
 /** Session `session` failed to catch up. */
-async function failed({ t }: BackupWorld, session: string) {
+async function failed({ t }: BackupWorld, session: SessionId) {
 	await (await t.host.get(CatchUp, {}, context)).failed({ session, error: "no worker" }, context);
 }
 
-/** Session `session`'s stored backup state. */
-async function stateOf({ t }: BackupWorld, session: string) {
-	return (await (await t.host.get(BackupStore, {}, context)).states.one.page({ session }, 1, context)).items[0]?.state;
+/** Session `session`'s stored backup state at the chosen target. */
+async function stateOf(world: BackupWorld, session: SessionId) {
+	const target = (await targetOf(world))!.target;
+	const store = await world.t.host.get(BackupStore, {}, context);
+	return (await store.states.one.page({ session, target }, 1, context)).items[0]?.state;
+}
+
+/** A problem in the plugin's words "the upload failed", with `details`. */
+function failure(details: string): Problem {
+	return { message: messages.message("uploadFailed"), details };
 }
 
 const MINUTE = 60 * 1000;
+/** A target other than the one chosen: the backup's own brand, made here for the test. */
+const ANOTHER = "another" as BackupTargetId;
+
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
@@ -100,13 +159,13 @@ describe("the sessions pending", () => {
 			assert.deepEqual((await pending(world)).due, sorted(a, b));
 			// Not caught up: still uploading, synced for another target, or with none named.
 			await report(world, a, { kind: "uploading" }, target);
-			await report(world, a, { kind: "synced" }, "another");
+			await report(world, a, { kind: "synced" }, ANOTHER);
 			await report(world, a, { kind: "synced" });
 			assert.deepEqual((await pending(world)).due, sorted(a, b));
 			await report(world, a, { kind: "synced" }, target);
 			assert.deepEqual((await pending(world)).due, [b]);
 			// A late report for another target (one chosen before) leaves it caught up.
-			await report(world, a, { kind: "synced" }, "another");
+			await report(world, a, { kind: "synced" }, ANOTHER);
 			assert.deepEqual((await pending(world)).due, [b]);
 		});
 	});
@@ -114,9 +173,73 @@ describe("the sessions pending", () => {
 	it("leave an archived session out, and take it in again once it is restored", async () => {
 		await withSessions(async (world, { a, b, c }) => {
 			assert.equal((await pending(world)).due.includes(c), false);
-			const store = await world.t.host.get(ThingsStore, {}, context);
-			await store.setArchived({ parent: world.pi, thing: c, archived: false }, context);
+			const store = await thingsStore(world.t.host, context);
+			await store.setArchived({ parent: world.pi, workspace: c, archived: false }, context);
 			assert.deepEqual((await pending(world)).due, sorted(a, b, c));
+		});
+	});
+
+	it("are walked a page at a time in id order, each once, also while sessions are made meanwhile", async () => {
+		await withSessions(async (world, { a, b }) => {
+			const more: SessionId[] = [];
+			for (let i = 0; i < 60; i++) more.push(await newSession(world, `s${i}`));
+			const pages: SessionId[][] = [];
+			const late: SessionId[] = [];
+			await walk(world, async (sessions) => {
+				pages.push(sessions);
+				// A session made meanwhile, while the first page is handed over: its id (a UUIDv7, made later) sorts after
+				// the rows walked, so this walk takes it. One only: a session made at every page would keep the walk going.
+				if (pages.length === 1) late.push(await newSession(world, "late"));
+				return true;
+			});
+			const walked = pages.flat();
+			assert.ok(pages.length >= 2 && pages[0]!.length === 50, `pages of ${pages.map((page) => page.length)}`);
+			assert.deepEqual(walked, [...walked].sort(), "in id order");
+			assert.deepEqual(walked, sorted(a, b, ...more, ...late), "every session once, the one made meanwhile too");
+		});
+	});
+
+	it("are exactly the live sessions not caught up, over more than one page", async () => {
+		await withSessions(async (world, { a, b }, target) => {
+			const more: SessionId[] = [];
+			for (let i = 0; i < 60; i++) more.push(await newSession(world, `s${i}`));
+			const all = [a, b, ...more].sort();
+			// Every third caught up: some on each page.
+			const synced = all.filter((_, i) => i % 3 === 0);
+			for (const session of synced) await report(world, session, { kind: "synced" }, target);
+			assert.deepEqual(
+				(await pending(world)).due,
+				all.filter((session) => !synced.includes(session)),
+			);
+		});
+	});
+
+	it("take a session live again while the last page was handed over, after its last row (Astra, round 1)", async () => {
+		await withBackup(async (world) => {
+			const [first, second] = [await newSession(world, "one"), await newSession(world, "two")].sort();
+			await archive(world, second!);
+			const store = await thingsStore(world.t.host, context);
+			const walked: SessionId[] = [];
+			await walk(world, async (sessions) => {
+				walked.push(...sessions);
+				// The larger id restored while the only page is handed over: the list already said nothing follows.
+				if (sessions.includes(first!))
+					await store.setArchived({ parent: world.pi, workspace: second!, archived: false }, context);
+				return true;
+			});
+			assert.deepEqual(walked, [first, second], "the session live again after the last row is walked");
+		});
+	});
+
+	it("are walked no further once a page says to stop", async () => {
+		await withSessions(async (world) => {
+			for (let i = 0; i < 60; i++) await newSession(world, `s${i}`);
+			let pages = 0;
+			await walk(world, async () => {
+				pages++;
+				return false;
+			});
+			assert.equal(pages, 1);
 		});
 	});
 
@@ -126,7 +249,7 @@ describe("the sessions pending", () => {
 			await setTarget(world, null);
 			assert.deepEqual(await pending(world), { due: [], waiting: 0, givenUp: [] });
 			await setTarget(world, folderChoice(world));
-			assert.notEqual((await targetOf(world))?.id, target);
+			assert.notEqual((await targetOf(world))?.target, target);
 			assert.deepEqual((await pending(world)).due, sorted(a, b));
 		});
 	});
@@ -173,7 +296,7 @@ describe("a session that fails", () => {
 				assert.deepEqual(await stateOf(world, a), {
 					kind: "stopped",
 					reason: "catch_up_failed",
-					error: "no worker",
+					problem: { message: stoppedMessage("catch_up_failed"), details: "no worker" },
 				});
 				// Opened: its worker uploads, and the sync replaces the state and catches it up.
 				await report(world, a, { kind: "synced" }, target);
@@ -223,12 +346,12 @@ describe("a report", () => {
 			// target's catch-up, which then counted the session caught up.
 			await setTarget(world, null);
 			await setTarget(world, folderChoice(world));
-			const target = (await targetOf(world))!.id;
+			const target = (await targetOf(world))!.target;
 			assert.notEqual(target, previous);
 			const catchUp = await world.t.host.get(CatchUp, {}, context);
 			const settled = catchUp.settle({ session: a }, context);
 			await report(world, a, { kind: "synced" }, previous);
-			await report(world, a, { kind: "retrying", error: "disk is offline" }, target);
+			await report(world, a, { kind: "retrying", problem: failure("disk is offline") }, target);
 			assert.equal(await settled, "retrying");
 		});
 	});
@@ -236,10 +359,10 @@ describe("a report", () => {
 
 describe("a session removed", () => {
 	/** Whether the server's store holds a caught-up row of `session`, as a backup of it would (its export). */
-	async function kept({ t }: BackupWorld, session: string): Promise<boolean> {
+	async function kept({ t }: BackupWorld, session: SessionId): Promise<boolean> {
 		const { store } = (await t.host.registry(ServerRuntime, context)).value;
 		for await (const part of store.export(context)) {
-			if (part.kind === "put" && part.table.endsWith("backup.caught-up") && part.row.session === session)
+			if (part.kind === "put" && part.table.endsWith("pi.backup.caught-up") && part.row.session === session)
 				return true;
 		}
 		return false;
@@ -253,7 +376,7 @@ describe("a session removed", () => {
 			await failed(world, a);
 			await failed(world, b);
 			assert.equal(await kept(world, a), true);
-			const things = await world.t.host.get(ThingsStore, {}, context);
+			const things = await thingsStore(world.t.host, context);
 			for (const session of [a, b]) await things.removeWorkspace({ workspace: session }, context);
 			await eventually(
 				async () => (await kept(world, a)) || (await kept(world, b)),
@@ -261,7 +384,7 @@ describe("a session removed", () => {
 			);
 			await failed(world, a);
 			await (await world.t.host.get(CatchUp, {}, context)).reported(
-				{ session: b, status: { state: { kind: "synced" }, at: 2 }, target },
+				{ session: b, status: { state: { kind: "synced" }, reportedAt: ids.epochMs(2) }, target },
 				context,
 			);
 			assert.deepEqual([await kept(world, a), await kept(world, b)], [false, false]);
@@ -276,7 +399,7 @@ describe("the wait for a session's report", () => {
 				world.t.root(async (root) => (await root.get(CatchUp, {})).settle({ session: a }, ctx), ctx);
 			const first = settle();
 			await report(world, a, { kind: "uploading" }, target);
-			await report(world, a, { kind: "retrying", error: "down" }, target);
+			await report(world, a, { kind: "retrying", problem: failure("down") }, target);
 			assert.equal(await first, "retrying");
 			const { context: cancelled, cancel } = withCancel(context);
 			const second = settle(cancelled);
@@ -301,7 +424,7 @@ describe("holding a session's worker", () => {
 		] as const) {
 			const answer = await holdWorker(
 				{ host: hostThat(async () => ({})), settle: async () => kind },
-				"s1",
+				ids.session("s1"),
 				60_000,
 				context,
 			);
@@ -312,7 +435,7 @@ describe("holding a session's worker", () => {
 	it("fails a worker that does not start, or does not settle within its bound", async () => {
 		const refused = await holdWorker(
 			{ host: hostThat(() => Promise.reject(new Error("no runner"))), settle: () => new Promise(() => {}) },
-			"s1",
+			ids.session("s1"),
 			60_000,
 			context,
 		);
@@ -322,7 +445,12 @@ describe("holding a session's worker", () => {
 			new Promise((_resolve, reject) =>
 				ctx.abortSignal?.addEventListener("abort", () => reject(ctx.abortSignal?.reason)),
 			);
-		const late = await holdWorker({ host: hostThat(never), settle: () => new Promise(() => {}) }, "s1", 50, context);
+		const late = await holdWorker(
+			{ host: hostThat(never), settle: () => new Promise(() => {}) },
+			ids.session("s1"),
+			50,
+			context,
+		);
 		assert.deepEqual(late, { kind: "failed", error: "no settled state in 0.05 s" });
 	});
 
@@ -332,7 +460,12 @@ describe("holding a session's worker", () => {
 			new Promise((_resolve, reject) =>
 				ctx.abortSignal?.addEventListener("abort", () => reject(ctx.abortSignal?.reason)),
 			);
-		const held = holdWorker({ host: hostThat(never), settle: () => new Promise(() => {}) }, "s1", 60_000, cancelled);
+		const held = holdWorker(
+			{ host: hostThat(never), settle: () => new Promise(() => {}) },
+			ids.session("s1"),
+			60_000,
+			cancelled,
+		);
 		cancel(new Error("the run ended"));
 		await assert.rejects(held, /the run ended/);
 	});
@@ -344,11 +477,22 @@ describe("a run", () => {
 			await setEnabled(world, true);
 			// The plugin tier starts no worker: the run holds both, each waiting for its first settled report. A's report
 			// of `stopped` ends its wait: the run fails it, and it waits for its next try (sent again until the run's wait
-			// is there to hear it).
+			// is there to hear it). The two sessions' pending state is read directly: a walk inside a poll would retry
+			// its own failure until the case times out.
+			const catchUp = await world.t.host.get(CatchUp, {}, context);
 			const after = await eventually(
 				async () => {
-					await report(world, a, { kind: "stopped", reason: "refused", error: "too large" }, target);
-					return pending(world);
+					await report(
+						world,
+						a,
+						{
+							kind: "stopped",
+							reason: "refused",
+							problem: { message: stoppedMessage("refused"), details: "too large" },
+						},
+						target,
+					);
+					return catchUp.pending({ sessions: [a, b] }, context);
 				},
 				(now) => now.waiting === 1,
 			);
@@ -356,3 +500,84 @@ describe("a run", () => {
 		});
 	});
 });
+
+/** The catch-up's table written and read through objects of the catch-up's own name, so it is the same table. */
+const OldCatchUp = backupPlugin.local("catch-up", { version: 2, params: {}, members: { fill: method() } });
+const NewCatchUp = backupPlugin.local("catch-up", {
+	version: 3,
+	params: {},
+	members: { read: method(obj({}), arr(obj({ session: str(), done: bool(), failures: int() }))) },
+});
+
+/** Session `n`'s id. */
+const old = (n: number) => ids.session(`old-${n}`);
+
+describe("a catch-up table version 1 wrote", () => {
+	it("opens with every session caught up due again, once: its state is a target's now (the store's version 2)", async () => {
+		const path = join(await mkdtemp(join(tmpdir(), "p4-backup-catch-up-")), "store.db");
+		const target = "target-1" as BackupTargetId;
+		const row = { target, firstFailedAt: NO_TIME, retryAt: NO_TIME, givenUp: false };
+		const oldFacet = defineFacet((host) =>
+			host.serve(OldCatchUp, (_params, self) => {
+				const rows = self.table(CaughtUpV1);
+				return {
+					fill: (ctx) =>
+						self.tx(async (tx) => {
+							tx.put(rows, { session: old(1), done: true, failures: 0, ...row });
+							tx.put(rows, { session: old(2), done: false, failures: 2, ...row });
+							return null;
+						}, ctx),
+				};
+			}),
+		);
+		const newFacet = defineFacet((host) =>
+			host.serve(NewCatchUp, (_params, self) => {
+				const rows = self.table(CaughtUp);
+				return {
+					read: (_args, ctx) =>
+						self.tx(async (tx) => {
+							const found = [];
+							for (const n of [1, 2]) {
+								const one = await tx.get(rows, { session: old(n) });
+								if (one !== undefined)
+									found.push({ session: one.session, done: one.done, failures: one.failures });
+							}
+							return found;
+						}, ctx),
+				};
+			}),
+		);
+		try {
+			await on(path, oldFacet, async (host) => {
+				await (await host.get(OldCatchUp, {}, context)).fill(context);
+			});
+			await on(path, newFacet, async (host) => {
+				assert.deepEqual(await (await host.get(NewCatchUp, {}, context)).read({}, context), [
+					{ session: old(1), done: false, failures: 0 },
+					{ session: old(2), done: false, failures: 2 },
+				]);
+			});
+		} finally {
+			await rm(dirname(path), { recursive: true, force: true });
+		}
+	});
+});
+
+/** A host on the store file at `path` with `facet` loaded, for `work`; closed after it. */
+async function on(path: string, facet: Facet<P4Principal>, work: (host: Host<P4Principal>) => Promise<void>) {
+	const store = await openStore(sqliteBackend(await openNodeSqliteDatabase(path)), context);
+	const host = createHost<P4Principal>({
+		address: Server(),
+		principal: { kind: "server" },
+		principalKey: callerKey,
+		store,
+		onError: (error) => assert.fail(error.kind),
+	});
+	try {
+		await host.load([{ name: backupPlugin.name, facet }], context);
+		await work(host);
+	} finally {
+		await host.close(context);
+		await store.close(context);
+	}
+}

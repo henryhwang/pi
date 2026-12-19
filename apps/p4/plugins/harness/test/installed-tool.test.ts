@@ -1,22 +1,22 @@
 // How the harness installs a tool (`installed-tool.ts`, target §6, decision 149): a tool without `direct` is installed
-// deferred and for scripts only, everything else as it was given; a direct tool as it is, less any `deferred` or
-// `callers` it was given (a plain literal, outside `defineTool`'s type), so it is offered; a `main` tool, a kind part's
+// deferred and for scripts only, everything else as it was given; a direct tool as it is, less any `deferred` it was
+// given (a plain literal, outside `defineTool`'s type), so it is offered, its `callers` kept; a `main` tool, a kind part's
 // or an always-installed extension's, refuses a call in a subagent's conversation, model-issued or nested in a script
 // there, and runs in a top-level one.
 
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { BACKGROUND_CONTEXT as context, defineFacet, defineThing, obj, str } from "@earendil-works/p4/v1";
+import { BACKGROUND_CONTEXT as context, defineFacet, obj, plugin, str } from "@earendil-works/p4/v1";
 import {
 	type ConversationId,
 	defineExtension,
-	defineTool,
 	fauxAssistantMessage,
 	fauxText,
 	fauxToolCall,
-	HarnessPlugins,
 	ROOT_CONVERSATION_ID,
 } from "@earendil-works/p4/v1/worker";
+import { HarnessPlugins } from "../contract.worker.ts";
+import { defineTool } from "../harness-part.ts";
 import { installedTool } from "../installed-tool.ts";
 import {
 	FAUX,
@@ -30,6 +30,8 @@ import {
 	SETTINGS,
 } from "./world.ts";
 
+const testNames = plugin("test");
+
 let world: HarnessWorld | undefined;
 
 afterEach(async () => {
@@ -39,7 +41,7 @@ afterEach(async () => {
 
 /** A kind tool behind code mode: a read that is safe to replay. */
 const listTool = defineTool({
-	name: "books_list",
+	name: "books__list",
 	description: "Lists the books.",
 	parameters: obj({ shelf: str() }),
 	structuredOutputSchema: obj({ shelf: str() }),
@@ -55,10 +57,10 @@ describe("installing a part's tool", () => {
 		assert.equal(installed.replay, "safe");
 		assert.equal(installed.structuredOutputSchema, listTool.structuredOutputSchema);
 		assert.equal(installed.parameters, listTool.parameters);
-		assert.equal(installed.execute, listTool.execute);
+		assert.equal(installed.description, listTool.description);
 	});
 
-	it("installs a direct tool as it is", () => {
+	it("installs a direct tool without changing where it can be called", () => {
 		const direct = defineTool({
 			name: "read",
 			description: "Reads.",
@@ -66,11 +68,13 @@ describe("installing a part's tool", () => {
 			direct: true,
 			execute: async () => ({ output: [] }),
 		});
-		assert.deepEqual(installedTool(direct), direct);
+		const { execute: _execute, ...installed } = installedTool(direct);
+		const { execute: _given, ...given } = direct;
+		assert.deepEqual(installed, given);
 	});
 
-	it("offers a direct tool given `deferred` or `callers`: the harness owns both", () => {
-		// A plain literal, as an always-installed extension may give one: `defineTool`'s type refuses both fields.
+	it("offers a direct tool given `deferred`, which the harness owns, and keeps its `callers`", () => {
+		// A plain literal, as an always-installed extension may give one: `defineTool`'s type refuses `deferred`.
 		const execute = async () => ({ output: [] });
 		const given = {
 			name: "peek",
@@ -78,21 +82,22 @@ describe("installing a part's tool", () => {
 			parameters: obj({}),
 			direct: true,
 			deferred: true,
-			callers: ["tools"],
+			callers: ["model"],
 			execute,
 		} as const;
-		assert.deepEqual(installedTool(given), {
+		const { execute: _execute, ...installed } = installedTool(given);
+		assert.deepEqual(installed, {
 			name: "peek",
 			description: "Peeks.",
 			parameters: given.parameters,
 			direct: true,
-			execute,
+			callers: ["model"],
 		});
 	});
 });
 
 /** The `main` case's kind: a subagent tool, and a main-only tool the model and scripts can call. */
-const Desk = defineThing("test.desk", { version: 1, ticks: {}, input: obj({}) });
+const Desk = testNames.thing("desk", { version: 1, ticks: {}, input: obj({}) });
 
 describe("a tool kept to the main conversation", () => {
 	for (const given of ["a kind's part", "an always-installed extension"] as const) {

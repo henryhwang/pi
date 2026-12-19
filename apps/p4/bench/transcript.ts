@@ -13,18 +13,18 @@
 //   the end: the frames dropped (target at most 5 % on the phone);
 // - the page's heap with every entry loaded, over an empty session's page (target at most 60 MiB);
 // and on the worker's side, in Node, the view's mapping (images as references) per commit of a 100-entry window.
-// Run from apps/p4 with Node 26 and CHROMIUM_BIN set, through heavy.sh bench:
+// Run from apps/p4 with Node 26 and CHROMIUM_BIN set, on an otherwise idle machine:
 //   node --conditions=source --disable-warning=ExperimentalWarning bench/transcript.ts
 
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, type Source } from "@earendil-works/p4/v1";
-import { type Browser, DESKTOP, PHONE, type Viewport } from "@earendil-works/p4/v1/testing";
+import { BACKGROUND_CONTEXT as context, type Source, sessionOf } from "@earendil-works/p4/v1";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
+import { type Browser, DESKTOP, ids, PHONE, pageWorld, type Viewport } from "@earendil-works/p4/v1/testing";
 import type { ConversationView, EntryRecord } from "@earendil-works/p4/v1/worker";
 import { viewMapper } from "../plugins/sessions/image-references.ts";
-import { pageWorld } from "../plugins/things/test/page-world.ts";
-import { leaveTheEnd, loadAll } from "../plugins/transcript/test/page-tools.ts";
 import { TranscriptProbe } from "../test/plugins/transcript-probe/contract.ts";
+import { leaveTheEnd, loadAll } from "../test/transcript-page.ts";
 import { CLOCK_MARK, type CpuProfile, pageClock, scriptP95 } from "./support/frame-script.ts";
 import { benchResults } from "./support/result.ts";
 
@@ -36,7 +36,7 @@ const DELTAS = results.runs(500, 100);
 const PROBE = fileURLToPath(new URL("../test/plugins/transcript-probe/", import.meta.url));
 
 /** Who makes the sessions: the bench. */
-const BY: Source = { kind: "plugin", plugin: "bench" };
+const BY: Source = { kind: "plugin", plugin: ids.plugin("bench") };
 
 /** An answer streamed at the end: long enough to keep its open block busy. */
 const STREAMED = Array.from(
@@ -97,10 +97,12 @@ for (const [name, viewport, slowdown] of [
 		const browser = world.page.browser;
 		await browser.call("Emulation.setCPUThrottlingRate", { rate: slowdown });
 		const session = async (title: string) =>
-			world.store((store, ctx) =>
-				store.makeWorkspace(
-					{ kind: "sessions.session", workspace: world.team, name: title, input: {}, by: BY },
-					ctx,
+			sessionOf(
+				await world.store((store, ctx) =>
+					store.makeWorkspace(
+						{ kind: SessionWorkspace.name, workspace: world.team, name: title, input: {}, by: BY },
+						ctx,
+					),
 				),
 			);
 		const empty = await session("Empty");

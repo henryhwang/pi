@@ -1,12 +1,15 @@
-// What the harness installs into its one Durable registry (target §6; p3's agent parts and their order): the harness's
-// own extensions (code mode, image fitting), the always-installed ones (`HarnessPlugins`) and one per kind, each under
-// its name. A name has one owner: the harness's own names are its for good, any other name is the first source's that
-// wants it, while it wants it, so a losing source never replaces or uninstalls the winner's extension. A change leaves
-// first and arrives after (Durable refuses a task name another installed extension has, so a task moving between two
-// extensions in one change must leave its old one first); an extension Durable refuses, or whose name another source
-// owns, waits out of the registry, reported, and is installed as soon as what blocked it is gone. Durable replaces an
-// installed name in place, so nothing is reordered but the harness's trailing own extensions (image fitting): a change
-// that appends a name moves them back to the end, so their hooks see what every other extension's hooks return.
+// What the harness installs into its one Durable registry (target §6): its own extensions, the always-installed ones
+// and one per kind, each under its name.
+// A name has one owner: the harness's own names are its for good, any other is the first source's that wants it, while
+// it wants it, so a losing source never replaces or uninstalls the winner's extension. A change leaves first and
+// arrives after: Durable refuses a task name another installed extension has. An extension Durable refuses, or whose
+// name another source owns, waits out of the registry, reported, until what blocked it is gone.
+//
+// Durable replaces an installed name in place, so nothing is reordered but the harness's trailing own extensions (image
+// fitting): a change that appends a name moves them back to the end, so their hooks see what every other extension's
+// hooks return. A tool name has one owner too (Durable lets a later same-name tool replace an earlier one silently):
+// the first installed extension that brings it; a later one goes without that tool, reported, until the owner lets it
+// go.
 
 import type { Extension, Registry } from "@earendil-works/p4/v1/worker";
 
@@ -28,15 +31,34 @@ type Entry = {
 	installed: boolean;
 	/** Why it waits out of the registry (the last refusal), while it does. */
 	refused: unknown;
+	/** The tool names it owns while installed. */
+	owned: ReadonlySet<string>;
+	/** The tool names it is installed without (another extension owns them). */
+	withheld: ReadonlySet<string>;
+	/** Its place among the entries in the order they were first wanted: a freed tool name goes to the earliest. */
+	readonly seq: number;
 };
 
-/** Reports why an extension of `source` named `name` is not installed (once per source, name and reason). */
-export type InstallReport = (source: Source, name: string, why: "install" | "name", error: unknown) => void;
+/** No tool names. */
+const NO_NAMES: ReadonlySet<string> = new Set();
+
+/**
+ * What `Installs` tells of an extension of `source` named `name`: why it is not installed as wanted (`failed`, at each
+ * change while it isn't: Durable refused it, another source owns its name, or it went in without tool names another
+ * extension owns), and that it is again (`worked`: installed, or with every tool it brings).
+ */
+export type InstallReports = {
+	readonly failed: (source: Source, name: string, why: InstallWhy, error: unknown) => void;
+	readonly worked: (source: Source, name: string, why: InstallWhy) => void;
+};
+
+/** Why an extension is not installed as wanted (see `InstallReports`). */
+export type InstallWhy = "install" | "name" | "withheld";
 
 /** The harness's registry: what each source wants, the names' owners, and what waits. */
 export class Installs {
 	readonly #registry: Registry;
-	readonly #report: InstallReport;
+	readonly #reports: InstallReports;
 	/** The harness's own names: never another source's. */
 	readonly #own: ReadonlySet<string>;
 	/** The harness's own extensions kept after every other (image fitting, an `afterTool` hook). */
@@ -46,16 +68,22 @@ export class Installs {
 	readonly #owners = new Map<string, Entry>();
 	/** The entries wanted but not installed (refused, or their name owned by another source). */
 	readonly #waiting = new Set<Entry>();
+	/** Each tool name's owner: the installed entry that brought it first. */
+	readonly #tools = new Map<string, Entry>();
+	/** The installed entries without some of their tools (`withheld`). */
+	readonly #short = new Set<Entry>();
+	/** The next entry's `seq`. */
+	#seq = 0;
 
 	/**
 	 * The installs of `registry`, `own` being the harness's own extensions (installed by `change("own", ...)`), its
 	 * `after` ones kept after every other.
 	 */
-	constructor(registry: Registry, own: Own, report: InstallReport) {
+	constructor(registry: Registry, own: Own, reports: InstallReports) {
 		this.#registry = registry;
 		this.#own = new Set([...own.before, ...own.after].map(({ name }) => name));
 		this.#last = own.after;
-		this.#report = report;
+		this.#reports = reports;
 	}
 
 	/** What `source` has installed under `name` now (`undefined`: nothing, it waits or wants nothing). */
@@ -82,24 +110,49 @@ export class Installs {
 				this.#leave(entry);
 				changed = true;
 			} else if (entry === undefined) {
-				const arrival: Entry = { source, name, extension, installed: false, refused: undefined };
+				const arrival: Entry = {
+					source,
+					name,
+					extension,
+					installed: false,
+					refused: undefined,
+					owned: NO_NAMES,
+					withheld: NO_NAMES,
+					seq: this.#seq++,
+				};
 				entries.set(name, arrival);
 				arrivals.push(arrival);
 			} else if (entry.extension !== extension) {
 				entry.extension = extension;
+				// The tool names it no longer brings are free before anything arrives.
+				const brings = new Set(extension.tools?.map((tool) => tool.name));
+				this.#ownTools(entry, new Set([...entry.owned].filter((tool) => brings.has(tool))), entry.withheld);
 				arrivals.push(entry);
 			}
 		}
-		for (const entry of arrivals) changed = this.#arrive(entry) || changed;
-		// A refusal is another extension's task or name, which may have left in this change: retried while one gets in.
-		while (changed && this.#waiting.size > 0) {
+		// The arrivals, and the extensions short of a tool name this change freed, in the order they were first wanted:
+		// an extension already installed (also one replaced in place now) gets a freed name before a new one.
+		changed = this.#claim(arrivals) || changed;
+		// A refusal is another extension's task, name or tool name, which may have left in this change: retried while one
+		// gets in.
+		while (changed && (this.#waiting.size > 0 || this.#short.size > 0)) {
 			changed = false;
 			for (const entry of [...this.#waiting]) changed = this.#arrive(entry) || changed;
+			changed = this.#claim([]) || changed;
 		}
 		this.#trail();
 		for (const entry of this.#waiting) {
 			const why = this.#owners.get(entry.name) === entry ? "install" : "name";
-			this.#report(entry.source, entry.name, why, entry.refused);
+			this.#reports.failed(entry.source, entry.name, why, entry.refused);
+		}
+		for (const entry of this.#short) {
+			const tools = [...entry.withheld].map((tool) => `${tool} (${this.#tools.get(tool)?.name})`);
+			this.#reports.failed(
+				entry.source,
+				entry.name,
+				"withheld",
+				new Error(`installed without tools other extensions own: ${tools}`),
+			);
 		}
 	}
 
@@ -119,12 +172,36 @@ export class Installs {
 		}
 	}
 
-	/** `entry` is no longer wanted: uninstalled if it was, its name free for a waiting source. */
+	/**
+	 * Installs `arrivals`, and again the extensions short of a tool name that is free now, all in the order they were
+	 * first wanted: each gets the names still free when its turn comes. Whether the registry changed.
+	 */
+	#claim(arrivals: readonly Entry[]): boolean {
+		let changed = false;
+		const arriving = new Set(arrivals);
+		for (const entry of [...new Set([...arrivals, ...this.#short])].sort((a, b) => a.seq - b.seq))
+			if (arriving.has(entry) || [...entry.withheld].some((tool) => !this.#tools.has(tool)))
+				changed = this.#arrive(entry) || changed;
+		return changed;
+	}
+
+	/** `entry` is no longer wanted: uninstalled if it was, its name and tool names free for a waiting source. */
 	#leave(entry: Entry): void {
 		this.#waiting.delete(entry);
+		this.#ownTools(entry, NO_NAMES, NO_NAMES);
 		if (this.#owners.get(entry.name) !== entry) return;
 		this.#owners.delete(entry.name);
 		if (entry.installed) this.#registry.uninstall(entry.extension);
+	}
+
+	/** `entry` owns the tool names in `owned` from now on (none it owned besides) and is short of `withheld`. */
+	#ownTools(entry: Entry, owned: ReadonlySet<string>, withheld: ReadonlySet<string>): void {
+		for (const tool of entry.owned) if (!owned.has(tool) && this.#tools.get(tool) === entry) this.#tools.delete(tool);
+		for (const tool of owned) this.#tools.set(tool, entry);
+		entry.owned = owned;
+		entry.withheld = withheld;
+		if (withheld.size > 0) this.#short.add(entry);
+		else if (this.#short.delete(entry)) this.#reports.worked(entry.source, entry.name, "withheld");
 	}
 
 	/**
@@ -142,19 +219,32 @@ export class Installs {
 			return false;
 		}
 		this.#owners.set(entry.name, entry);
+		const { extension } = entry;
+		const withheld = new Set<string>();
+		for (const { name } of extension.tools ?? []) {
+			const owner = this.#tools.get(name);
+			if (owner !== undefined && owner !== entry) withheld.add(name);
+		}
+		const tools = extension.tools?.filter(({ name }) => !withheld.has(name));
 		try {
-			this.#registry.install(entry.extension);
+			this.#registry.install(withheld.size === 0 ? extension : { ...extension, tools });
 		} catch (error) {
 			const had = entry.installed;
-			if (had) this.#registry.uninstall(entry.extension);
+			if (had) this.#registry.uninstall(extension);
 			entry.installed = false;
 			entry.refused = error;
+			this.#ownTools(entry, NO_NAMES, NO_NAMES);
 			this.#waiting.add(entry);
 			return had;
 		}
 		entry.installed = true;
 		entry.refused = undefined;
+		this.#ownTools(entry, new Set(tools?.map(({ name }) => name)), withheld);
 		this.#waiting.delete(entry);
+		// Installed: whatever refused this source's extension of that name before (this entry waiting, or an earlier one
+		// that left while it waited) is over.
+		this.#reports.worked(entry.source, entry.name, "install");
+		this.#reports.worked(entry.source, entry.name, "name");
 		return true;
 	}
 }

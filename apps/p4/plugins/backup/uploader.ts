@@ -1,13 +1,19 @@
-// One session store's uploads to the backup target, on the session's worker: Chord's `uploadSession` from the store's
-// outbox, run by a `FlushScheduler` soon after each commit (about 200 ms after an urgent one), with the last sequence
-// the target holds kept beside the store, per target (`backup/<target id>/`). Ported from p2's backup
-// (`apps/p2/plugins/backup/uploader.ts`) without its accounts (no target here has one yet); the relay's refusals
-// (`uploads.ts`) become states: no target is `paused` (`no_target`), a target not reachable `retrying`, an invalid
-// one `stopped` (`invalid_target`).
+// One session store's uploads to the backup target, on the session's worker: Chord's `uploadSession` from the outbox.
+// The last sequence the target holds is kept beside the store, per target (`backup/<target id>/`).
 
 import { randomBytes } from "node:crypto";
+// machine-paths: this worker's own data folder, on the server's machine (never a machine's path).
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT, type ChordStore, type Context, checkValue, PluginError } from "@earendil-works/p4/v1";
+import {
+	BACKGROUND_CONTEXT,
+	type ChordStore,
+	type Context,
+	checkValue,
+	epochNow,
+	type MessageData,
+	PluginError,
+	type Problem,
+} from "@earendil-works/p4/v1";
 // Types only: a module both facets use loads neither facet's API at run time (the server's may not load `/v1/worker`);
 // the functions come with `sync`.
 import type {
@@ -18,15 +24,9 @@ import type {
 	UploadResult,
 	uploadSession,
 } from "@earendil-works/p4/v1/worker";
-import {
-	type BackupState,
-	type BackupStatus,
-	CopyId,
-	copyName,
-	INVALID_TARGET,
-	NO_TARGET,
-	SESSION_GONE,
-} from "./contract.ts";
+import type { BackupState, BackupStatus, BackupTargetId } from "./contract.ts";
+import { messages, stoppedMessage } from "./messages.ts";
+import { CopyId, copyName, type DeviceId, INVALID_TARGET, NO_TARGET, SESSION_GONE, UNREACHABLE } from "./own.ts";
 
 /** Chord's upload pieces, from the facet's own API: `/v1/worker` on a session's worker, `/v1/server` on the server. */
 export type SyncKit = {
@@ -41,10 +41,10 @@ export type BackupUploaderOptions = {
 	readonly sync: SyncKit;
 	/** The session's store, its outbox on. */
 	readonly store: ChordStore;
-	/** The session: its store's name at the target. */
-	readonly session: string;
+	/** Its store's name at the target: the session's id, or the server store's name (`server-backup.ts`). */
+	readonly name: string;
 	/** This Pi server's device (`SessionBackup.device`), the one its slots carry. */
-	readonly device: string;
+	readonly device: DeviceId;
 	/** Where the store's slots are created: only `putBatch` (an upload never reads the target). */
 	readonly remote: SessionSyncUploader;
 	/** The folder the bookmark is kept in: `backup/<target id>` beside the store. */
@@ -53,7 +53,7 @@ export type BackupUploaderOptions = {
 	/** Where the backup stands, after each upload or failure. */
 	readonly report: (status: BackupStatus) => void;
 	/** Writes copy `copy`'s metadata at the target (`SessionBackup.describe`), made at `at` (ISO time). */
-	readonly describe: (copy: string, at: string, context: Context) => Promise<void>;
+	readonly describe: (copy: CopyId, at: string, context: Context) => Promise<void>;
 	/** Scheduler delays, for tests. */
 	readonly intervalMs?: number;
 	readonly urgentMs?: number;
@@ -86,8 +86,9 @@ export class BackupUploader {
 			...(options.intervalMs === undefined ? {} : { intervalMs: options.intervalMs }),
 			...(options.urgentMs === undefined ? {} : { urgentMs: options.urgentMs }),
 		});
-		// Whatever the store holds that the target does not (commits from before a restart), soon.
-		this.#scheduler.notify(false);
+		// Whatever the store holds that the target does not (commits from before a restart, or all of it for a target just
+		// chosen or backup just turned on) goes at once, as an urgent commit does: the person sees it synced, not 5 s later.
+		this.#scheduler.notify(true);
 	}
 
 	/** The store committed; `urgent` for what should leave the machine soon (`isUrgentCommit`). */
@@ -136,7 +137,7 @@ export class BackupUploader {
 			await this.#state.delete(name, context);
 			result = await this.#upload(name, context);
 		}
-		if (result.type === "diverged" && name === this.#options.session) {
+		if (result.type === "diverged" && name === this.#options.name) {
 			// Another Pi continued the session first: this store goes up whole as a copy, both histories kept.
 			name = await this.#copy(context);
 			result = await this.#upload(name, context);
@@ -150,33 +151,26 @@ export class BackupUploader {
 			// A target emptied again within this flush (a target that does not keep what it took), or a copy diverged.
 			case "remote_empty":
 			case "diverged":
-				this.#stop(
-					{ kind: "stopped", reason: "diverged", error: "the backup's history is not this store's" },
-					synced,
-				);
+				this.#stop({ kind: "stopped", reason: "diverged", problem: stopped("diverged", "") }, synced);
 				return;
 			case "behind":
-				this.#stop({ kind: "stopped", reason: "behind", error: "the store lost commits the backup holds" }, synced);
+				this.#stop({ kind: "stopped", reason: "behind", problem: stopped("behind", "") }, synced);
 				return;
 			case "refused":
-				this.#stop(
-					{ kind: "stopped", reason: "refused", error: `the target refused the slot (${result.reason})` },
-					synced,
-				);
+				this.#stop({ kind: "stopped", reason: "refused", problem: stopped("refused", result.reason) }, synced);
 				return;
 		}
 	}
 
 	/** A failed flush as a state: the relay's refusals by their code, anything else passing (retried with backoff). */
 	#failed(error: unknown): void {
-		const message = error instanceof Error ? error.message : String(error);
 		const code = error instanceof PluginError ? error.code : undefined;
 		// Deleted: nothing more goes up, and nothing is reported (the session has no row to report to).
 		if (code === SESSION_GONE) this.#stopped = true;
 		else if (code === NO_TARGET) this.#report({ kind: "paused", reason: "no_target" }, undefined);
 		else if (code === INVALID_TARGET)
-			this.#stop({ kind: "stopped", reason: "invalid_target", error: message }, undefined);
-		else this.#report({ kind: "retrying", error: message }, undefined);
+			this.#stop({ kind: "stopped", reason: "invalid_target", problem: problemOf(error) }, undefined);
+		else this.#report({ kind: "retrying", problem: problemOf(error) }, undefined);
 	}
 
 	#upload(name: string, context: Context): Promise<UploadResult> {
@@ -187,12 +181,12 @@ export class BackupUploader {
 	/** The store's name at the target: the session, or its copy once it diverged (`<session>.copy`, read once). */
 	async #name(context: Context): Promise<string> {
 		if (this.#current !== undefined) return this.#current;
-		const { files, bookmarks, session } = this.#options;
-		const read = await files.readTextFile(join(bookmarks, `${session}.copy`), context);
+		const { files, bookmarks, name } = this.#options;
+		const read = await files.readTextFile(join(bookmarks, `${name}.copy`), context);
 		// A missing pointer is a store not copied; any other failure to read it fails (the file system's answer).
 		if (!read.ok && (read.error as { readonly code?: unknown }).code !== "not_found") throw read.error;
 		const copy = read.ok ? copyOf(read.value) : undefined;
-		this.#current = copyName(session, copy);
+		this.#current = copyName(name, copy);
 		return this.#current;
 	}
 
@@ -202,15 +196,16 @@ export class BackupUploader {
 	 * A crash in between leaves a copy with metadata only, and the next start makes another.
 	 */
 	async #copy(context: Context): Promise<string> {
-		const { files, bookmarks, session, describe } = this.#options;
-		const copy = randomBytes(4).toString("hex");
+		const { files, bookmarks, name, describe } = this.#options;
+		// A copy's id is made here.
+		const copy = randomBytes(4).toString("hex") as CopyId;
 		const at = new Date().toISOString();
 		await describe(copy, at, context);
-		const pointer = join(bookmarks, `${session}.copy`);
+		const pointer = join(bookmarks, `${name}.copy`);
 		const temporary = `${pointer}.tmp`;
 		for (const step of [
 			() => files.createDir(bookmarks, { recursive: true }, context),
-			() => files.writeFile(temporary, JSON.stringify({ copy, copyOf: session, at }), context),
+			() => files.writeFile(temporary, JSON.stringify({ copy, copyOf: name, at }), context),
 			() => files.flushFile(temporary, context),
 			() => files.renameFile(temporary, pointer, context),
 			() => files.flushDir(bookmarks, context),
@@ -218,7 +213,7 @@ export class BackupUploader {
 			const done = await step();
 			if (!done.ok) throw done.error;
 		}
-		this.#current = copyName(session, copy);
+		this.#current = copyName(name, copy);
 		return this.#current;
 	}
 
@@ -232,7 +227,7 @@ export class BackupUploader {
 	}
 
 	#report(state: BackupStatus["state"], syncedHead: number | undefined): void {
-		this.#options.report({ state, ...(syncedHead === undefined ? {} : { syncedHead }), at: Date.now() });
+		this.#options.report({ state, ...(syncedHead === undefined ? {} : { syncedHead }), reportedAt: epochNow() });
 	}
 
 	async #synced(name: string, context: Context): Promise<number | undefined> {
@@ -240,18 +235,39 @@ export class BackupUploader {
 	}
 }
 
+/** A stop for `reason` in the plugin's words, with `details` (the target's own reason; `""`: none). */
+function stopped(reason: "diverged" | "behind" | "refused", details: string): Problem {
+	return { message: stoppedMessage(reason), details };
+}
+
+/**
+ * The problem a failed flush is: the target's own reason when the relay refused it as unreachable or invalid (its
+ * refusal carries the target's message, `uploads.ts`), else the plugin's "the upload failed" with the failure's words.
+ */
+function problemOf(error: unknown): Problem {
+	if (error instanceof PluginError && (error.code === UNREACHABLE || error.code === INVALID_TARGET)) {
+		// The relay's own refusals carry the target's message as their details (`openOwnersTarget`).
+		return { message: (error.details as { readonly message: MessageData }).message, details: "" };
+	}
+	return {
+		message: messages.message("uploadFailed"),
+		details: error instanceof Error ? error.message : String(error),
+	};
+}
+
 /** The folder of a session's upload bookmarks for target `target`, beside its store in the worker's directory `dir`. */
-export function bookmarksOf(dir: string, target: string): string {
+export function bookmarksOf(dir: string, target: BackupTargetId): string {
 	return join(dir, "backup", target);
 }
 
 /** The copy a pointer file names, or `undefined` for one this code did not write (a file on disk: a trust boundary). */
-function copyOf(text: string): string | undefined {
+function copyOf(text: string): CopyId | undefined {
 	try {
 		const stored: unknown = JSON.parse(text);
 		const copy =
 			typeof stored === "object" && stored !== null ? (stored as { readonly copy?: unknown }).copy : undefined;
-		return checkValue(CopyId, copy) === undefined ? (copy as string) : undefined;
+		// Checked against its schema: a copy's id, read back as one.
+		return checkValue(CopyId, copy) === undefined ? (copy as CopyId) : undefined;
 	} catch {
 		return undefined;
 	}

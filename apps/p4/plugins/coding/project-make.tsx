@@ -1,112 +1,79 @@
-// The project's make step (`ProjectMake`, ERNDL-1275; `MakeProps`): its folder (a full path, required), the model its
-// sessions start with (prefilled from the nearest defaults; left untouched it is left out and the server copies it)
-// and the machine (this device's unless the reader picks another they may use). Next hands the input on; the generic
-// make flow makes the project with it. The app's New project sheet uses the same form (`ProjectForm`) with its own
-// fields before it (the name) and its own submit (Make, held while its make is out).
+// The project's make form (`ProjectMake`): its folder, the model its sessions start with, and Private.
+// The model is prefilled from the nearest defaults the person reads and sent as shown, never left to the server's
+// nearest defaults, which may be ones the person can't read. A pick is kept as made, also when its machine's row goes
+// from the live list: the make, checking the machine rule, refuses it, never a silent switch to this device.
 
-import { Button, Dropdown, Field, Input, Stack } from "@earendil-works/elanor-react";
-import type { ModelChoice } from "@earendil-works/p4/v1";
-import { type MakeProps, ModelPicker, useMachines, useMessages, useNewSessionModels } from "@earendil-works/p4/v1/web";
-import { type ReactNode, useState } from "react";
-import { useNearestDefaults } from "../sessions/nearest-defaults.ts";
+import type { Location, ModelChoice } from "@earendil-works/p4/v1/harness";
+import {
+	ErrorLine,
+	type MakeProps,
+	PrivateChoice,
+	RowList,
+	useMakeState,
+	useMessages,
+	ValueRow,
+} from "@earendil-works/p4/v1/web";
+import { ModelPicker, useSessionModels } from "@earendil-works/p4/v1/web/providers";
+import { LocationPicker, useNearestDefaults } from "@earendil-works/p4/v1/web/sessions";
+import { useState } from "react";
 import type { ProjectInput } from "./contract.ts";
 import { messages } from "./messages.ts";
 
-/** The machine choice's value for this device (no machine has this id): left out, the server takes this device. */
-const THIS_DEVICE = "";
-
-/** The make step (see the file's head). */
-export function ProjectMake({ workspace, onReady }: MakeProps<ProjectInput>) {
+/** The make form (see the file's head). */
+export function ProjectMake({ workspace, onState }: MakeProps<ProjectInput>) {
 	const { t } = useMessages(messages);
-	return <ProjectForm onSubmit={onReady} submit={t("next")} workspace={workspace} />;
-}
-
-/**
- * The project's fields in `workspace` (`before`: the caller's own fields first), submitted as its make input once the
- * folder is a full path and the caller doesn't hold it back (`blocked`).
- */
-export function ProjectForm({
-	workspace,
-	before,
-	submit,
-	blocked = false,
-	onSubmit,
-}: {
-	readonly workspace: string;
-	readonly before?: ReactNode;
-	readonly submit: string;
-	readonly blocked?: boolean;
-	readonly onSubmit: (input: ProjectInput) => void;
-}) {
-	const { t } = useMessages(messages);
-	const models = useNewSessionModels(workspace);
-	const machines = useMachines(workspace);
-	const { defaults } = useNearestDefaults(workspace);
-	const [folder, setFolder] = useState("");
-	const [model, setModel] = useState<ModelChoice | undefined>(undefined);
-	const [machine, setMachine] = useState(THIS_DEVICE);
-	const items = [
-		{ value: THIS_DEVICE, label: t("thisDevice") },
-		...(machines ?? []).filter((row) => row.usable).map((row) => ({ value: row.id, label: row.name })),
-	];
-	const ready = folder.startsWith("/") && !blocked;
+	const held = useSessionModels(workspace, "new");
+	const models = held.kind === "ready" ? held.rows : undefined;
+	const nearest = useNearestDefaults(workspace);
+	const defaults = nearest.kind === "ready" ? nearest.defaults : undefined;
+	const [location, setLocation] = useState<Location | null>(null);
+	// Untouched, it shows the nearest readable defaults' model, and that is what is sent.
+	const [model, setModel] = useState<ModelChoice | null | undefined>(undefined);
+	const shownModel = model === undefined ? (defaults?.model ?? null) : model;
+	const [priv, setPrivate] = useState(false);
+	useMakeState(
+		onState,
+		() =>
+			nearest.kind === "loading"
+				? { kind: "waiting" }
+				: // The defaults failed: Make held with why, never a guess.
+					nearest.kind === "failed"
+					? { kind: "missing", line: nearest.error }
+					: location === null
+						? { kind: "missing", line: t("chooseFolder") }
+						: {
+								kind: "ready",
+								input: {
+									folder: location.folder,
+									machine: location.machine,
+									model: shownModel,
+									...(priv ? { private: true } : {}),
+								},
+							},
+		[nearest, location, shownModel, priv, t],
+	);
 	return (
-		<form
-			data-coding-project-make=""
-			onSubmit={(event) => {
-				event.preventDefault();
-				if (!ready) return;
-				onSubmit({
-					folder,
-					...(model === undefined ? {} : { model }),
-					...(machine === THIS_DEVICE ? {} : { machine }),
-				});
-			}}
-		>
-			<Stack gap="small">
-				{before}
-				<Field.Root>
-					<Field.Label>{t("folder")}</Field.Label>
-					<Input
-						data-coding-folder=""
-						onChange={(event) => setFolder(event.currentTarget.value)}
-						placeholder={t("folderPlaceholder")}
-						value={folder}
-					/>
-					{folder.startsWith("/") ? null : <Field.Description>{t("fullPath")}</Field.Description>}
-				</Field.Root>
-				<Field.Root>
-					<Field.Label>{t("model")}</Field.Label>
-					<ModelPicker models={models} onChange={setModel} value={model ?? defaults?.model ?? null} />
-				</Field.Root>
-				<Dropdown.Root
-					items={items}
-					onValueChange={(next: string | null) => setMachine(next ?? THIS_DEVICE)}
-					value={machine}
-				>
-					<Dropdown.Label>{t("machine")}</Dropdown.Label>
-					<Dropdown.Trigger data-coding-machine="">
-						<Dropdown.Value />
-						<Dropdown.Icon />
-					</Dropdown.Trigger>
-					<Dropdown.Portal>
-						<Dropdown.Positioner>
-							<Dropdown.Popup>
-								<Dropdown.List>
-									{items.map((item) => (
-										<Dropdown.Item data-coding-machine-item={item.value} key={item.value} value={item.value}>
-											<Dropdown.ItemText>{item.label}</Dropdown.ItemText>
-										</Dropdown.Item>
-									))}
-								</Dropdown.List>
-							</Dropdown.Popup>
-						</Dropdown.Positioner>
-					</Dropdown.Portal>
-				</Dropdown.Root>
-				<Button data-coding-project-next="" disabled={!ready} type="submit">
-					{submit}
-				</Button>
-			</Stack>
-		</form>
+		<div data-coding-project-make="">
+			<RowList>
+				<ValueRow
+					control={
+						<LocationPicker
+							empty={messages.message("chooseFolderShort")}
+							look="row"
+							onChange={setLocation}
+							value={location}
+							workspace={workspace}
+						/>
+					}
+					data={{ "data-coding-folder": "" }}
+					label={t("folder")}
+				/>
+				<ModelPicker models={models} onChange={setModel} value={shownModel} variant="rows" />
+				<PrivateChoice checked={priv} onChange={setPrivate} />
+			</RowList>
+			{held.kind === "failed" || held.kind === "unavailable" ? (
+				<ErrorLine text={held.kind === "failed" ? held.error : held.why} />
+			) : null}
+		</div>
 	);
 }

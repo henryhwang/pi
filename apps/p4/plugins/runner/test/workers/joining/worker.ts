@@ -5,19 +5,16 @@
 
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
-import { contribute, defineFacet, until, untilAborted } from "@earendil-works/p4/v1";
-import {
-	defineExtension,
-	defineTask,
-	HarnessPlugins,
-	ROOT_CONVERSATION_ID,
-	SessionHarness,
-	WorkerRuntime,
-} from "@earendil-works/p4/v1/worker";
+import { contribute, defineFacet, plugin, until, untilAborted } from "@earendil-works/p4/v1";
+import { defineExtension, defineTask, ROOT_CONVERSATION_ID, WorkerRuntime } from "@earendil-works/p4/v1/worker";
+import { HarnessPlugins, SessionHarness } from "@earendil-works/p4/v1/worker/harness";
+
+/** The maker of the fixture's names. */
+const runnerTestJoiningPlugin = plugin("p4-runner-test-joining");
 
 /** The task: its input is the gate's path. */
 const Joining = defineTask<string, { phase: "run" }, null>({
-	name: "runner-test.joining",
+	name: runnerTestJoiningPlugin.id("joining"),
 	version: 1,
 	initial: () => ({ phase: "run" }),
 	phases: {
@@ -35,8 +32,10 @@ const Joining = defineTask<string, { phase: "run" }, null>({
 });
 
 export default defineFacet((host, self) => {
-	self.contribute(HarnessPlugins, [defineExtension({ name: "runner-test.joining", tasks: [Joining] })]);
-	contribute(host, "runner-test.joining", (object) => {
+	self.contribute(HarnessPlugins, [
+		defineExtension({ name: runnerTestJoiningPlugin.id("joining"), tasks: [Joining] }),
+	]);
+	contribute(host, runnerTestJoiningPlugin.id("joining"), (object) => {
 		const runtime = object.registry(WorkerRuntime);
 		object.onLive(async (ctx) => {
 			const harnesses = await runtime.value.host.registry(SessionHarness, ctx);

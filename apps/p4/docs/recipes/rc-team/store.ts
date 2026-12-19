@@ -1,38 +1,33 @@
-// The team store: the message of the day's text (keyed by its thing) and the install's team settings (one row).
-import {
-	bool,
-	defineTable,
-	eq,
-	type FacetHost,
-	local,
-	method,
-	obj,
-	type P4Principal,
-	queries,
-	query,
-	str,
-} from "@earendil-works/p4/v1";
+// The team store: the message of the day's text (keyed by its thing) and the install's team settings (one row), which
+// server code reads as state (`quietByDefault`: the team kind's `making`, the owners' `TeamSettings`).
+import { bool, eq, type FacetHost, method, obj, type P4Principal, queries, query, str } from "@earendil-works/p4/v1";
+import { MotdId } from "./contract.ts";
+import { teamPlugin } from "./plugin.ts";
 
 /** The team plugin's rows, their named queries and every write. */
-export const TeamStore = local("team.store", {
-	version: 1,
+export const TeamStore = teamPlugin.local("store", {
+	// 2: `quietByDefault` state, not a named query of the settings' row.
+	version: 2,
 	params: {},
 	members: {
 		/** Message `motd`'s text; none while never set. */
-		texts: queries(obj({ text: str() }), { of: obj({ motd: str() }) }),
-		/** The install's settings; none while never set. */
-		settings: queries(obj({ quietByDefault: bool() }), { all: obj({}) }),
-		setText: method(obj({ motd: str(), text: str() })),
-		clearText: method(obj({ motd: str() })),
+		texts: queries(obj({ text: str() }), { one: obj({ motd: MotdId }) }),
+		/** Whether new teams start quiet unless asked otherwise (false while never set). */
+		quietByDefault: bool(),
+		setText: method(obj({ motd: MotdId, text: str() })),
+		clearText: method(obj({ motd: MotdId })),
 		setQuietByDefault: method(obj({ quiet: bool() })),
 	},
 });
 
-const Texts = defineTable("team.texts", { version: 1, columns: { motd: str(), text: str() }, key: ["motd"] });
-const Settings = defineTable("team.settings", {
+const Texts = teamPlugin.table("texts", { version: 1, columns: { motd: MotdId, text: str() }, key: ["motd"] });
+// The key column was `id` until the typed-ids pass renamed it here in place: a recipe is never installed, so no store
+// holds the old name. A real plugin renames a column with a new version (`evolveTable`) and a test that opens a store
+// the old version wrote (data.md, "The test every change needs").
+const Settings = teamPlugin.table("settings", {
 	version: 1,
-	columns: { id: str(), quietByDefault: bool() },
-	key: ["id"],
+	columns: { slot: str(), quietByDefault: bool() },
+	key: ["slot"],
 });
 
 /** Serves `TeamStore` on `host`. */
@@ -46,16 +41,19 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 				texts,
 				{ map: ({ text }) => ({ text }), reads: ["text"] },
 				{
-					of: ({ motd }: { motd: string }) => query(Texts).where((row) => eq(row.motd, motd)),
+					one: ({ motd }: { motd: MotdId }) => query(Texts).where((row) => eq(row.motd, motd)),
 				},
 			),
-			// One row, keyed "install".
-			settings: self.queries(
-				settings,
-				{ map: ({ quietByDefault }) => ({ quietByDefault }), reads: ["quietByDefault"] },
-				{
-					all: (_args: Record<string, never>) => query(Settings).where((row) => eq(row.id, "install")),
-				},
+			// One row, keyed "install" (the key: one keyed read, live).
+			quietByDefault: self.derive(
+				[
+					self.query(
+						settings,
+						query(Settings).where((row) => eq(row.slot, "install")),
+						1,
+					),
+				],
+				([rows]) => rows[0]?.quietByDefault ?? false,
 			),
 			setText: ({ motd, text }, ctx) =>
 				self.tx(async (tx) => {
@@ -69,7 +67,7 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 				}, ctx),
 			setQuietByDefault: ({ quiet }, ctx) =>
 				self.tx(async (tx) => {
-					tx.put(settings, { id: "install", quietByDefault: quiet });
+					tx.put(settings, { slot: "install", quietByDefault: quiet });
 					return null;
 				}, ctx),
 		};

@@ -1,22 +1,16 @@
-// What the sessions plugin promises other plugins' server code (target §9): `SessionIndex`, the sessions there are as
-// rows of their ids, a facade over the agent things' store (`store.ts`'s `index`): one session by id, and every session
-// in id order, paged. The backup reads it (a report's session exists; the catch-up walks every session) without
-// reaching the plugin's private store or starting a worker. Through `/v1/server`.
+// The sessions plugin's contract for server facets (`@earendil-works/p4/v1/server/sessions`): what other plugins'
+// server code uses of sessions, including optional cleanup after permanent session removal (`SessionRemoved`).
 
-import { local, obj, queries, type Static, str } from "@earendil-works/p4/v1";
+import type { Ctx, P4Principal, SessionId } from "@earendil-works/p4/v1";
+import { sessionsPlugin } from "./plugin.ts";
 
-/** A session as `SessionIndex` lists it: its id. */
-export const SessionIndexRow = obj({ session: str() });
+/** A repeatable cleanup after worker removal and before the agent thing's rows are deleted. */
+export type SessionRemovedStep = (session: SessionId, context: Ctx<P4Principal>) => Promise<void>;
 
-/** A session as `SessionIndex` lists it (see `SessionIndexRow`). */
-export type SessionIndexRow = Static<typeof SessionIndexRow>;
-
-/**
- * The sessions there are, archived ones too (each a session workspace with its agent thing): `one`, session `session`
- * if there is one; `all`, every session in id order (page through it: nothing caps it).
- */
-export const SessionIndex = local("sessions.index", {
+/** Cleanup steps in plugin order. A failure keeps the agent thing's rows and retries its deletion hook. */
+export const SessionRemoved = sessionsPlugin.registry<SessionRemovedStep, readonly SessionRemovedStep[]>("removed", {
 	version: 1,
-	params: {},
-	members: { sessions: queries(SessionIndexRow, { one: obj({ session: str() }), all: obj({}) }) },
 });
+
+export { modelOfferedCheck } from "./choice-checks.ts";
+export { nearestDefaults } from "./defaults.ts";

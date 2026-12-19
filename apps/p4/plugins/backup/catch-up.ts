@@ -1,24 +1,16 @@
-// The backup's catch-up (ERNDL-1158): a session's worker uploads its store only while it runs, so a session nobody
-// opens after backup is turned on would never be uploaded. The catch-up starts the worker of every session backed up
-// (the Pi's backup on: every live session) that is not caught up with the current target, as the sessions plugin's
-// start pass does: it holds the session's `SessionStart` until the worker reports a settled state, then lets go, two at
-// a time, so a Pi with thousands of sessions catches up in the background. Its first upload is one full copy. The
-// sessions come a page at a time from the sessions plugin's `SessionIndex`, in id order, nothing kept between pages;
-// archived ones are skipped (`Things.archivedOf`), as no route starts an archived session's worker (target §9): once
-// restored, a session is pending again.
+// The backup's catch-up: starts the worker of every backed-up session not caught up with the current target, since a
+// worker uploads its store only while it runs and a session nobody opens would never be uploaded. Two at a time, each
+// held until its worker settles, so thousands of sessions catch up in the background; a first upload is a full copy.
+// Archived sessions are no rows of the World, so they are never woken (target §9). A session made during a run is woken
+// by it only if its id sorts after the rows walked, else by a later run. The run's list keeps every row it paged until
+// the run ends: bounded by the live sessions, about 0.5 KiB a row.
 //
-// A session is caught up once its worker reports `synced` for the current target (`backup.caught-up`, one row per
-// session: a new target means a new catch-up). Nothing is kept in memory only: a run cut off (the server's restart)
-// goes on with the sessions not caught up, and waking one twice costs a worker start, its upload finding nothing new.
-// It runs when the server starts, when the target changes and when backup is turned on, and again every 30 minutes
-// while sessions are left:
-// - `retrying` (the target unreachable) ends the run: every other session would wait out its bound too;
-// - a session that fails (`stopped`, its worker not starting or not settling within 2 minutes) is reported and tried
-//   again after 30 minutes, then 1 hour, 2, 4, ..., at most once a day. After 7 days of failing it is given up: its
-//   backup state becomes `stopped` (`catch_up_failed`, with the last error), which the owner's overview counts and
-//   lists (backup tools retry, then list the error: Backblaze, Arq). A session given up is tried again only when
-//   something changes: the server starts (a Pi update may fix the cause), the target changes (its rows count as none),
-//   or the session is opened (its worker uploads; `synced` replaces the state and catches it up).
+// Caught up is a stored row per session and target (a new target means a new catch-up); nothing is in memory only, so a
+// run cut off goes on with the rest, and waking one twice costs only a worker start. `retrying` (the target
+// unreachable) ends the run: every other session would wait out its bound too. A failing session is retried with
+// backoff (30 minutes doubling, at most once a day); after 7 days it is given up as `stopped` (`catch_up_failed`), as
+// backup tools retry then list the error, and tried again only when the server starts (an update may fix the cause),
+// the target changes, or the session is opened.
 
 import {
 	and,
@@ -27,94 +19,126 @@ import {
 	type Context,
 	type Ctx,
 	contribute,
-	defineTable,
+	type EpochMs,
+	epochNow,
+	epochPlus,
 	eq,
+	evolveTable,
 	type FacetHost,
 	type Host,
 	inArray,
 	int,
-	local,
 	method,
-	nul,
+	NO_TIME,
 	num,
 	obj,
 	opt,
 	type P4Principal,
+	PI_WORKSPACE,
 	query,
 	reportError,
+	SelectionList,
+	type SelectionRow,
+	type SelectionRowKey,
+	SessionId,
+	sessionOf,
 	sleep,
 	str,
-	union,
 	untilAborted,
+	type WorkspaceId,
 	withAbortSignal,
 	withCancel,
 } from "@earendil-works/p4/v1";
-import { ServerRuntime, SessionIndex, SessionStart, Things } from "@earendil-works/p4/v1/server";
-import { BackupStatus, StateKind } from "./contract.ts";
+import { effectsOpen, ServerRuntime, serveSelections, Things } from "@earendil-works/p4/v1/server";
+import { SessionStart, SessionWorkspace } from "@earendil-works/p4/v1/sessions";
+import { BackupKind, BackupStatus, BackupTargetId } from "./contract.ts";
+import { stoppedMessage } from "./messages.ts";
+import { StateKind } from "./own.ts";
+import { backupPlugin } from "./plugin.ts";
 import { BackupStore } from "./store.ts";
 
+/**
+ * Every live session, in id order (no sort keys: the key's order, stable for paging): what the catch-up walks, held as
+ * the server under Pi.
+ */
+const LiveSessions = backupPlugin.selection("live-sessions", {
+	kinds: [SessionWorkspace],
+	depth: "everything",
+	sort: [],
+});
+
 /** The catch-up's own data and its wait for a session's report, for the server's door and its loop. */
-export const CatchUp = local("backup.catch-up", {
-	version: 1,
+export const CatchUp = backupPlugin.local("catch-up", {
+	// A report's state says why as a problem (`BackupState` version 2).
+	version: 3,
 	params: {},
 	members: {
 		/**
 		 * Session `session` reported `status` while uploading to target `target`: `synced` for the current target marks
 		 * it caught up; any state but `uploading` ends a wait for it.
 		 */
-		reported: method(obj({ session: str(), status: BackupStatus, target: opt(str()) })),
+		reported: method(obj({ session: SessionId, status: BackupStatus, target: opt(BackupTargetId) })),
 		/**
-		 * Of the page of sessions after `after` (in id order; the first page without it), the live ones not caught up
-		 * with the current target: `due` the ones to wake now, `waiting` how many wait for their next try after failing,
-		 * `givenUp` the ones given up; `next`, where the next page starts (`null` at the end). None while no target is
+		 * Of `sessions` (a page of live ones), those not caught up with the current target: `due` the ones to wake now,
+		 * `waiting` how many wait for their next try after failing, `givenUp` the ones given up. None while no target is
 		 * chosen.
 		 */
 		pending: method(
-			obj({ after: opt(str()) }),
-			obj({ due: arr(str()), waiting: int(), givenUp: arr(str()), next: union([str(), nul()]) }),
+			obj({ sessions: arr(SessionId) }),
+			obj({ due: arr(SessionId), waiting: int(), givenUp: arr(SessionId) }),
 		),
 		/**
 		 * Session `session` failed to catch up with the current target, with `error`: its next try waits longer each
 		 * time; failing for 7 days, it is given up and its backup state is `stopped` (`catch_up_failed`).
 		 */
-		failed: method(obj({ session: str(), error: str() })),
+		failed: method(obj({ session: SessionId, error: str() })),
 		/** Waits for session `session`'s next report of a settled state (any but `uploading`), and answers its kind. */
-		settle: method(obj({ session: str() }), StateKind),
+		settle: method(obj({ session: SessionId }), StateKind),
 		/** Forgets session `session`, gone: its catch-up row. Safe to repeat. */
-		forget: method(obj({ session: str() })),
+		forget: method(obj({ session: SessionId })),
 	},
 });
 
 /**
- * Each session's catch-up with a target: the target's id, whether it is caught up (`done`), and else how
- * many times it failed, since when (`failingSince`), when it may be tried again (`retryAt`) and whether it was given
- * up (times in ms since the epoch). One row per session: a row of another target counts as none.
+ * Each session's catch-up with a target: the target's id, whether it is caught up (`done`), and else how many times it
+ * failed, since when (`firstFailedAt`), when it may be tried again (`retryAt`) and whether it was given up. One row per
+ * session: a row of another target counts as none.
  */
-const CaughtUp = defineTable("backup.caught-up", {
+export const CaughtUpV1 = backupPlugin.table("caught-up", {
 	version: 1,
 	columns: {
-		session: str(),
-		target: str(),
+		session: SessionId,
+		target: BackupTargetId,
 		done: bool(),
 		failures: int(),
-		failingSince: num(),
-		retryAt: num(),
+		firstFailedAt: num<EpochMs>(),
+		retryAt: num<EpochMs>(),
 		givenUp: bool(),
 	},
 	key: ["session"],
 });
 
+/**
+ * The catch-up rows (see version 1 above), version 2: a version 1 row caught up is due again, once. The backup store's
+ * states are a target's (its sessions table's version 2), and the states its version 1 stores name no target, so the
+ * overview counts none of them; a session's next `synced` report gives its state its target again, and the catch-up's
+ * wake is what brings it for sessions nobody opens (a worker start each, two at a time, its upload finding nothing
+ * new).
+ */
+export const CaughtUp = evolveTable(CaughtUpV1, (t) => t.update({ set: { done: false } }));
+
 /** How long a session may fail to catch up before it is given up. */
 const GIVE_UP_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** A wait for a session's next settled report: the target it is for (none chosen: `undefined`), and its end. */
-type Wait = { readonly target: string | undefined; readonly done: (kind: StateKind) => void };
+type Wait = { readonly target: BackupTargetId | undefined; readonly done: (kind: StateKind) => void };
 
-/** How many sessions one page of `pending` reads: a batch, every session visited. */
-const PAGE = 100;
+/** Counts the catch-up's runs that walk the live sessions (backup on, its effects open): a test pins it. */
+export const CATCH_UP_WALKS = backupPlugin.id("catch-up-walks");
 
-/** Serves `CatchUp` and runs the catch-up on `host`. */
+/** Serves `CatchUp`, registers `LiveSessions` and runs the catch-up on `host`. */
 export function serveCatchUp(host: FacetHost<P4Principal>): void {
+	serveSelections(host, [LiveSessions]);
 	host.serve(CatchUp, (_params, self) => {
 		const rows = self.table(CaughtUp);
 		const store = self.get(BackupStore, {});
@@ -123,16 +147,16 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 		 * Each session's waits for its next settled report, each for the target chosen when it began: a report of another
 		 * target (one chosen before, late) ends none.
 		 */
-		const waits = new Map<string, Set<Wait>>();
+		const waits = new Map<SessionId, Set<Wait>>();
 		/**
 		 * Whether session `session` is gone (removed with its workspace): a write that raced its removal (a hold failing,
 		 * a report arriving after the `workspaceGone` hook forgot it) is taken back. Read after the write: the removal's
 		 * commit comes before its hook, so a write after the hook finds the session gone here.
 		 */
-		const gone = async (session: string, ctx: Ctx<P4Principal>) =>
+		const gone = async (session: SessionId, ctx: Ctx<P4Principal>) =>
 			(await things.archivedOf({ workspaces: [session] }, ctx)).length === 0;
 		/** Deletes session `session`'s row. */
-		const remove = (session: string, ctx: Ctx<P4Principal>) =>
+		const remove = (session: SessionId, ctx: Ctx<P4Principal>) =>
 			self.tx(async (tx) => {
 				// Most gone workspaces are no session: nothing written for them.
 				if ((await tx.get(rows, { session })) !== undefined) tx.delete(rows, { session });
@@ -142,7 +166,7 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 			reported: async ({ session, status, target }, ctx) => {
 				const state = status.state;
 				if (state.kind === "uploading") return null;
-				if (state.kind === "synced" && target !== undefined && target === store.target.value?.id) {
+				if (state.kind === "synced" && target !== undefined && target === store.target.value?.target) {
 					const wrote = await self.tx(async (tx) => {
 						// Caught up already: every upload reports synced, and a write would commit the backed-up store.
 						const row = await tx.get(rows, { session });
@@ -152,8 +176,8 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 							target,
 							done: true,
 							failures: 0,
-							failingSince: 0,
-							retryAt: 0,
+							firstFailedAt: NO_TIME,
+							retryAt: NO_TIME,
 							givenUp: false,
 						});
 						return true;
@@ -166,24 +190,13 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 				}
 				return null;
 			},
-			pending: async ({ after }, ctx) => {
-				const target = store.target.value?.id;
-				if (target === undefined) return { due: [], waiting: 0, givenUp: [], next: null };
-				// Held for this call only: the sessions plugin may be left out (a Pi without sessions catches nothing up).
-				const sessions = await ctx.get(SessionIndex, {});
-				const page = await sessions.sessions.all.page({}, PAGE, ctx, { after });
-				const ids = page.items.map(({ session }) => session);
-				// Archived sessions (and any gone meanwhile) are left out: no route starts their workers.
-				const live =
-					ids.length === 0
-						? []
-						: (await things.archivedOf({ workspaces: ids }, ctx))
-								.filter(({ archived }) => !archived)
-								.map(({ workspace }) => workspace);
-				const now = Date.now();
-				const done = new Set<string>();
-				const later = new Set<string>();
-				const givenUp: string[] = [];
+			pending: async ({ sessions: live }, ctx) => {
+				const target = store.target.value?.target;
+				if (target === undefined) return { due: [], waiting: 0, givenUp: [] };
+				const now = epochNow();
+				const done = new Set<SessionId>();
+				const later = new Set<SessionId>();
+				const givenUp: SessionId[] = [];
 				if (live.length > 0) {
 					await self.tx(async (tx) => {
 						for await (const row of tx.rows(
@@ -199,21 +212,21 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 				}
 				const skipped = new Set(givenUp);
 				const due = live.filter((session) => !done.has(session) && !later.has(session) && !skipped.has(session));
-				return { due, waiting: later.size, givenUp, next: page.next ?? null };
+				return { due, waiting: later.size, givenUp };
 			},
 			failed: async ({ session, error }, ctx) => {
-				const target = store.target.value?.id;
+				const target = store.target.value?.target;
 				if (target === undefined) return null;
-				const now = Date.now();
+				const now = epochNow();
 				const givenUp = await self.tx(async (tx) => {
 					const row = await tx.get(rows, { session });
 					const ours = row?.target === target ? row : undefined;
 					if (ours?.done === true) return false;
 					const failures = (ours?.failures ?? 0) + 1;
-					const failingSince = ours?.failingSince ?? now;
-					const gaveUp = now - failingSince >= GIVE_UP_MS;
-					const retryAt = now + backOff(failures);
-					tx.put(rows, { session, target, done: false, failures, failingSince, retryAt, givenUp: gaveUp });
+					const firstFailedAt = ours?.firstFailedAt ?? now;
+					const gaveUp = now - firstFailedAt >= GIVE_UP_MS;
+					const retryAt = epochPlus(now, backOff(failures));
+					tx.put(rows, { session, target, done: false, failures, firstFailedAt, retryAt, givenUp: gaveUp });
 					return gaveUp;
 				}, ctx);
 				// A hold that began before the session was removed may fail after: its row is not made again.
@@ -222,8 +235,9 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 					return null;
 				}
 				if (givenUp) {
-					const state = { kind: "stopped", reason: "catch_up_failed", error } as const;
-					await store.report({ session, status: { state, at: now } }, ctx);
+					const problem = { message: stoppedMessage("catch_up_failed"), details: error };
+					const state = { kind: "stopped", reason: "catch_up_failed", problem } as const;
+					await store.report({ session, status: { state, reportedAt: now }, target }, ctx);
 				}
 				return null;
 			},
@@ -239,7 +253,7 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 						signal?.removeEventListener("abort", aborted);
 					};
 					const wait: Wait = {
-						target: store.target.value?.id,
+						target: store.target.value?.target,
 						done: (kind) => {
 							off();
 							resolve(kind);
@@ -256,8 +270,11 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 		};
 	});
 
-	contribute(host, "backup.catch-up-run", (self) => {
+	contribute(host, backupPlugin.id("catch-up-run"), (self) => {
 		const store = self.get(BackupStore, {});
+		// Caught up only while backup is on and a lock on it isn't being applied: a gate closing stops the run.
+		const open = effectsOpen(self, BackupKind.name);
+		const active = self.derive([store.enabled, open], ([on, effects]) => on && effects);
 		const catchUp = self.get(CatchUp, {});
 		const runtime = self.registry(ServerRuntime);
 		self.onLive(async (ctx) => {
@@ -281,10 +298,11 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 			/** One pass over the sessions due, page by page: whether any is left for a later one. */
 			const run = async (runCtx: Context): Promise<"done" | "left"> => {
 				// Backup off: nothing to catch up; turning it on runs again.
-				if (!store.enabled.value) return "done";
+				if (!active.value) return "done";
+				runCtx.telemetry.metrics?.counter(CATCH_UP_WALKS).add(1);
 				let left = false;
 				let unreachable = false;
-				const wake = async (session: string) => {
+				const wake = async (session: SessionId) => {
 					if (unreachable) return;
 					const settled = await hold(session, runCtx);
 					switch (settled.kind) {
@@ -303,25 +321,28 @@ export function serveCatchUp(host: FacetHost<P4Principal>): void {
 							return;
 					}
 				};
-				let after: string | undefined;
-				do {
-					const page = await catchUp.pending(after === undefined ? {} : { after }, runCtx);
-					if (page.waiting > 0) left = true;
-					await inTurns(retriedGivenUp ? page.due : [...page.due, ...page.givenUp], wake, runCtx);
-					after = page.next ?? undefined;
-					// The target unreachable: every other session would wait out its bound too.
-				} while (after !== undefined && !unreachable && runCtx.abortSignal?.aborted !== true);
+				await walkLiveSessions(
+					runtime.value.host,
+					async (sessions) => {
+						const page = await catchUp.pending({ sessions }, runCtx);
+						if (page.waiting > 0) left = true;
+						await inTurns(retriedGivenUp ? page.due : [...page.due, ...page.givenUp], wake, runCtx);
+						// The target unreachable: every other session would wait out its bound too.
+						return !unreachable;
+					},
+					runCtx,
+				);
 				if (runCtx.abortSignal?.aborted !== true) retriedGivenUp = true;
 				return left || unreachable ? "left" : "done";
 			};
-			const hold = (session: string, runCtx: Context) =>
+			const hold = (session: SessionId, runCtx: Context) =>
 				holdWorker(
 					{ host: runtime.value.host, settle: (args, settleCtx) => catchUp.settle(args, settleCtx) },
 					session,
 					SESSION_MS,
 					runCtx,
 				);
-			const watches = [await store.target.watch(ctx), await store.enabled.watch(ctx)];
+			const watches = [await store.target.watch(ctx), await active.watch(ctx)];
 			try {
 				// A watch calls back on changes only: the run at the start is this one.
 				for (const watch of watches) watch.start(async () => restart());
@@ -346,7 +367,7 @@ const SESSION_MS = 2 * 60 * 1000;
 /** What `holdWorker` holds a worker through: the host whose roots reach it, and the wait for its settled report. */
 export type WorkerHold = {
 	readonly host: Pick<Host<P4Principal>, "root">;
-	readonly settle: (args: { readonly session: string }, context: Context) => Promise<StateKind>;
+	readonly settle: (args: { readonly session: SessionId }, context: Context) => Promise<StateKind>;
 };
 
 /**
@@ -356,7 +377,7 @@ export type WorkerHold = {
  */
 export async function holdWorker(
 	{ host, settle }: WorkerHold,
-	session: string,
+	session: SessionId,
 	boundMs: number,
 	context: Context,
 ): Promise<Held> {
@@ -380,6 +401,67 @@ export async function holdWorker(
 	}
 }
 
+/** The catch-up's own screen: the paging window of its list of `LiveSessions`. */
+const CATCH_UP_SCREEN = backupPlugin.id("catch-up");
+
+/**
+ * Walks `LiveSessions` as the server, a page at a time: holds its list for the walk, hands `page` the sessions after
+ * the last page's (each once), reading the list again after each page (a session that became live meanwhile, after the
+ * last one handed over, is the next page's), asks `more` only once no loaded row is left and the list says more follow;
+ * ends when nothing is left, `page` answers false or `context` aborts, letting go of the list. A Pi without the
+ * sessions plugin lists none.
+ */
+export async function walkLiveSessions(
+	host: Pick<Host<P4Principal>, "root">,
+	page: (sessions: SessionId[]) => Promise<boolean>,
+	context: Context,
+): Promise<void> {
+	await host.root(async (root) => {
+		const walk = await root.get(SelectionList, {
+			screen: CATCH_UP_SCREEN,
+			selection: LiveSessions.name,
+			workspace: PI_WORKSPACE,
+		});
+		// A list has a window only while followed: the watch keeps it for the walk.
+		const followed = await walk.list.watch(context);
+		followed.start(async () => {});
+		try {
+			// The last row handed over: the rows after it (in key order) are the next page's.
+			let last: SelectionRowKey | undefined;
+			while (context.abortSignal?.aborted !== true) {
+				const { rows, moreAfter } = walk.list.value;
+				const fresh = rows.slice(last === undefined ? 0 : firstAfter(rows, last));
+				if (fresh.length > 0) {
+					last = fresh.at(-1)!.row;
+					// A Selection of a workspace kind lists lines: each row's key is its workspace's id.
+					if (!(await page(fresh.map(({ row }) => sessionOf(row as WorkspaceId))))) return;
+					// The page took time (workers held): the list is read again before anything else.
+					continue;
+				}
+				if (!moreAfter) return;
+				await walk.more(context);
+			}
+		} finally {
+			await followed.stop();
+		}
+	}, context);
+}
+
+/**
+ * The place of the first of `rows` whose key sorts after `key` (a binary search: `LiveSessions` has no sort keys, so
+ * its rows come in the order of their keys, compared code unit by code unit as the list's end is).
+ */
+function firstAfter(rows: readonly SelectionRow[], key: SelectionRowKey): number {
+	let low = 0;
+	let high = rows.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (rows[middle]!.row <= key) low = middle + 1;
+		else high = middle;
+	}
+	return low;
+}
+
 /** How long until the next run while sessions are left, and the first wait of a session that failed. */
 const RETRY_MS = 30 * 60 * 1000;
 
@@ -397,7 +479,7 @@ const AT_ONCE = 2;
 /**
  * Runs `wake` for every one of `sessions`, at most `AT_ONCE` at a time, until `ctx` aborts (as the start pass does).
  */
-async function inTurns(sessions: readonly string[], wake: (session: string) => Promise<void>, ctx: Context) {
+async function inTurns(sessions: readonly SessionId[], wake: (session: SessionId) => Promise<void>, ctx: Context) {
 	let next = 0;
 	const turn = async (): Promise<void> => {
 		while (next < sessions.length && ctx.abortSignal?.aborted !== true) await wake(sessions[next++]!);

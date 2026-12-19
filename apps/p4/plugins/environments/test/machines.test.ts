@@ -1,53 +1,52 @@
 // The machine picker's projection (`machines.ts`, `Machines { workspace }`, target §14): the machines a caller is let in
-// on in a workspace, of every machine kind, whole, in id order, each with the machine rule's answer (a person needs
+// on in a workspace, of every machine kind, a whole list by folded name, then id, each with the machine rule's answer (a person needs
 // Use: one let in only by a kind's own Edit sees it, not usable) and whether the Agents party has Work there (withheld
 // here, or vetoed above, it hasn't); a machine with no tick for the caller, or hidden in the workspace from a
 // non-holder, is absent; things of other kinds never show; live: a tick, a link, a rename, an unlink and an uninstall
 // reach an open object; for a person or an agent present in the workspace (a row of the answers: an inherited property
-// is none), never anyone else or the server; it runs no query, and a change no row shows sends nothing; a reload of the
-// plugin keeps an open picker.
+// is none), never anyone else or the server; it runs no query, a change no row shows sends nothing, and a change of
+// one machine tells its row alone; a reload of the plugin keeps an open picker.
 
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { MachineRow } from "@earendil-works/p4/v1";
 import {
 	type Ctx,
 	BACKGROUND_CONTEXT as context,
 	defineFacet,
-	Machines,
 	type P4Principal,
-	type Party,
 	type Reference,
 	type Static,
-	ThisDevice,
+	type ThingId,
 	until,
+	type WorkspaceId,
 } from "@earendil-works/p4/v1";
 import { OneThing } from "@earendil-works/p4/v1/server";
-import { within } from "../../../test/until.ts";
-import { BY, type KindServer, kindServer, refused } from "../../things/test/kind-server.ts";
-import { Board } from "../../things/test/kinds.ts";
+import { ids, type KindServer, kindServer, refused, within } from "@earendil-works/p4/v1/testing";
+import { BOXES, TestBox } from "../../../test/test-machine.ts";
+import { BY } from "../../../test/things/kind-server.ts";
+import { BOARD, Board } from "../../../test/things/kinds.ts";
+import { type MachineRow, Machines, ThisDevice } from "../contract.ts";
 import environmentsServer from "../server.ts";
-import { BOXES, TestBox } from "./test-machine.ts";
 
 /** The environments plugin's root. */
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 
 /** The environments plugin's name. */
-const ENVIRONMENTS = "@earendil-works/p4-environments";
+const ENVIRONMENTS = "pi.environments";
 
 /** A machine row. */
 type Row = Static<typeof MachineRow>;
 
-/** The Agents party. */
-const AGENTS: Party = { kind: "agents" };
-
 let n: KindServer<typeof ThisDevice>;
 /** This device's thing. */
-let device: string;
+let device: ThingId;
 
 beforeEach(async () => {
-	n = await kindServer({ name: ENVIRONMENTS, root: ROOT, server: environmentsServer }, ThisDevice, context, [BOXES]);
+	n = await kindServer({ name: ENVIRONMENTS, root: ROOT, server: environmentsServer }, ThisDevice, context, [
+		BOXES,
+		BOARD,
+	]);
 	const one = await n.host.get(OneThing, { kind: ThisDevice.name }, context);
 	device = await until(one.thing, (thing) => thing !== "", within("This device", context));
 	one.release();
@@ -56,26 +55,22 @@ beforeEach(async () => {
 afterEach(() => n.close());
 
 /** A box made in `where`, named `name`. */
-const box = (where: string, name: string) =>
+const box = (where: WorkspaceId, name: string) =>
 	n.things.make({ kind: TestBox.name, name, workspace: where, input: {}, by: BY }, context);
 
 /** A thing of another kind (the test host's board) made in `where`. */
-const board = (where: string) =>
+const board = (where: WorkspaceId) =>
 	n.things.make({ kind: Board.name, name: "Plans", workspace: where, input: {}, by: BY }, context);
-
-/** Gives (or withholds) `party` tick `tick` on `thing` in `where`. */
-const tick = (where: string, thing: string, party: Party, name: string, gives: boolean) =>
-	n.tick(where, thing, party, name, gives);
 
 /** Runs `fn` with `principal` holding `Machines { workspace }`, its rows watched. */
 function picking<T>(
 	principal: P4Principal,
-	workspace: string,
+	workspace: WorkspaceId,
 	fn: (picker: Reference<typeof Machines>, ctx: Ctx<P4Principal>) => Promise<T>,
 ): Promise<T> {
 	return n.host.root(
 		async (ctx) => {
-			const picker = await ctx.get(Machines, { workspace }, { readyTimeout: 500 });
+			const picker = await ctx.get(Machines, { workspace });
 			return fn(picker, ctx);
 		},
 		context,
@@ -83,105 +78,111 @@ function picking<T>(
 	);
 }
 
-/** Waits until `picker`'s rows satisfy `done`; the rows. */
-const rowsWhen = (picker: Reference<typeof Machines>, done: (rows: readonly Row[]) => boolean, ctx: Ctx<P4Principal>) =>
-	until(picker.machines, done, within("the machines", ctx));
+/** Waits until `picker`'s rows satisfy `done` (a list: followed meanwhile); the rows. */
+const rowsWhen = async (
+	picker: Reference<typeof Machines>,
+	done: (rows: readonly Row[]) => boolean,
+	ctx: Ctx<P4Principal>,
+) => (await until(picker.machines, ({ rows }) => done(rows), within("the machines", ctx))).rows;
+
+/** `picker`'s rows now (a list: followed for the look). */
+const rowsNow = (picker: Reference<typeof Machines>, ctx: Ctx<P4Principal>) => rowsWhen(picker, () => true, ctx);
 
 describe("the rows", () => {
-	it("are every machine the caller is let in on, of every kind, in id order, with the machine rule's answer", async () => {
+	it("are every machine the caller is let in on, of every kind, by name, with the machine rule's answer", async () => {
 		const buildBox = await box(n.pi, "build-box");
 		await board(n.pi);
 		const leo = await n.person("Leo");
-		await picking(leo, n.pi, async (picker) => {
-			const expected = [
-				{ id: device, name: "This device", usable: true, agentsWork: true },
-				{ id: buildBox, name: "build-box", usable: true, agentsWork: true },
-			].sort((a, b) => (a.id < b.id ? -1 : 1));
-			assert.deepEqual(picker.machines.value, expected);
-		});
-	});
-
-	it("are in id order, whatever order the machines were made in", async () => {
-		const made = [device];
-		// Made until the order they were made in is not their ids' order, so the order shown can only be the sort's.
-		while (made.length < 3 || made.every((id, i) => i === 0 || made[i - 1]! < id)) made.push(await box(n.pi, "box"));
-		const leo = await n.person("Leo");
-		await picking(leo, n.pi, async (picker) => {
-			assert.deepEqual(
-				picker.machines.value.map(({ id }) => id),
-				[...made].sort(),
-				"the machines by id",
-			);
-		});
-	});
-
-	it("show a machine the person is let in on by its kind's own Edit only as not usable", async () => {
-		const buildBox = await box(n.pi, "build-box");
-		const leo = await n.person("Leo");
-		const party: Party = { kind: "person", person: leo.id };
-		await tick(n.pi, buildBox, party, "use", false);
-		await tick(n.pi, buildBox, party, "edit", true);
-		await tick(n.pi, device, party, "use", false);
-		await picking(leo, n.pi, async (picker) => {
-			assert.deepEqual(picker.machines.value, [
-				{ id: buildBox, name: "build-box", usable: false, agentsWork: true },
+		await picking(leo, n.pi, async (picker, ctx) => {
+			assert.deepEqual(await rowsNow(picker, ctx), [
+				{
+					machine: buildBox,
+					name: "build-box",
+					sortName: "build-box",
+					usable: true,
+					agentsWork: true,
+					status: "ready",
+				},
+				{
+					machine: device,
+					name: "This device",
+					sortName: "this device",
+					usable: true,
+					agentsWork: true,
+					status: "ready",
+				},
 			]);
 		});
 	});
 
-	it("leave out a machine hidden in the workspace from a person without Hide", async () => {
-		const family = await n.workspace("s1");
-		const leo = await n.person("Leo", family);
-		await n.things.setSwitch({ workspace: family, item: { kind: "thing", thing: device }, shown: false }, context);
-		await picking(leo, family, async (picker) => {
-			assert.deepEqual(picker.machines.value, []);
+	it("are by folded name (case and accents aside), then id, whatever order they came in", async () => {
+		const zed = await box(n.pi, "Zed");
+		const eclair = await box(n.pi, "Éclair");
+		const alpha = await box(n.pi, "alpha");
+		const twin = await box(n.pi, "alpha");
+		const leo = await n.person("Leo");
+		await picking(leo, n.pi, async (picker, ctx) => {
+			assert.deepEqual(
+				(await rowsNow(picker, ctx)).map(({ machine }) => machine),
+				[...[alpha, twin].sort(), eclair, device, zed],
+				"alpha (two, by id), Éclair, This device, Zed",
+			);
 		});
 	});
 
-	it("say the agents may not work where their Work is withheld here, or vetoed above", async () => {
-		const family = await n.workspace("s1");
+	it("leave out a machine hidden in the workspace from a person without Hide", async () => {
+		const family = await n.workspace(ids.session("s1"));
+		const leo = await n.person("Leo", family);
+		await n.things.setSwitch({ workspace: family, item: { kind: "thing", thing: device }, shown: false }, context);
+		await picking(leo, family, async (picker, ctx) => {
+			assert.deepEqual(await rowsNow(picker, ctx), []);
+		});
+	});
+
+	it("say a new session's agents may work on every machine here (Work from Viewer; they are Participant at least)", async () => {
+		const family = await n.workspace(ids.session("s1"));
 		const leo = await n.person("Leo", family);
 		const buildBox = await box(n.pi, "build-box");
-		await tick(family, device, AGENTS, "work", false);
-		await tick(n.pi, buildBox, AGENTS, "work", false);
-		await picking(leo, family, async (picker) => {
-			const rows = picker.machines.value;
+		await picking(leo, family, async (picker, ctx) => {
+			const rows = await rowsNow(picker, ctx);
 			assert.deepEqual(
-				rows.map(({ id, agentsWork }) => [id, agentsWork]),
+				rows.map(({ machine, agentsWork }) => [machine, agentsWork]),
 				[
-					[device, false],
-					[buildBox, false],
-				].sort((a, b) => (a[0]! < b[0]! ? -1 : 1)),
+					[buildBox, true],
+					[device, true],
+				],
 			);
 		});
 	});
 });
 
 describe("live", () => {
-	it("a tick, a link, a rename and an unlink reach an open picker", async () => {
-		const family = await n.workspace("s1");
+	it("a switch, a move, a rename and a removal reach an open picker", async () => {
+		const family = await n.workspace(ids.session("s1"));
+		// A Participant: no Hide, so a machine hidden here leaves the picker.
 		const leo = await n.person("Leo", family);
-		const party: Party = { kind: "person", person: leo.id };
-		const other = await n.workspace("s2");
+		await n.things.setRole(
+			{ workspace: family, party: { kind: "person", person: leo.person }, role: "participant", source: BY, by: BY },
+			context,
+		);
+		const other = await n.workspace(ids.session("s2"));
 		const buildBox = await box(other, "build-box");
 		await picking(leo, family, async (picker, ctx) => {
 			assert.deepEqual(
-				picker.machines.value.map(({ id }) => id),
+				(await rowsNow(picker, ctx)).map(({ machine }) => machine),
 				[device],
 			);
-			await tick(family, device, party, "use", false);
+			const device1 = { kind: "thing", thing: device } as const;
+			await n.things.setSwitch({ workspace: family, item: device1, shown: false }, context);
 			await rowsWhen(picker, (rows) => rows.length === 0, ctx);
-			await n.things.setTicks(
-				{ source: BY, ticks: [{ workspace: family, thing: device, party, tick: "use" }] },
-				context,
-			);
+			await n.things.setSwitch({ workspace: family, item: device1 }, context);
 			await rowsWhen(picker, (rows) => rows[0]?.usable === true, ctx);
-			await n.things.link({ workspace: family, thing: buildBox }, context);
-			await rowsWhen(picker, (rows) => rows.some(({ id }) => id === buildBox), ctx);
+			await n.things.move({ workspace: family, from: other, thing: buildBox }, context);
+			await rowsWhen(picker, (rows) => rows.some(({ machine }) => machine === buildBox), ctx);
 			await n.things.rename({ thing: buildBox, name: "build-box 2" }, context);
 			await rowsWhen(picker, (rows) => rows.some(({ name }) => name === "build-box 2"), ctx);
-			await n.things.unlink({ workspace: family, thing: buildBox }, context);
-			await rowsWhen(picker, (rows) => !rows.some(({ id }) => id === buildBox), ctx);
+			await n.things.remove({ workspace: family, thing: buildBox }, context);
+			await rowsWhen(picker, (rows) => !rows.some(({ machine }) => machine === buildBox), ctx);
 		});
 	});
 
@@ -195,9 +196,9 @@ describe("live", () => {
 				context,
 				defineFacet(() => {}),
 			);
-			await rowsWhen(picker, (rows) => rows.length === 1 && rows[0]!.id === device, ctx);
+			await rowsWhen(picker, (rows) => rows.length === 1 && rows[0]!.machine === device, ctx);
 			await n.world.reload(BOXES.name, context, BOXES.facet);
-			await rowsWhen(picker, (rows) => rows.some(({ id }) => id === buildBox), ctx);
+			await rowsWhen(picker, (rows) => rows.some(({ machine }) => machine === buildBox), ctx);
 		});
 	});
 });
@@ -206,12 +207,12 @@ describe("a reload of the plugin", () => {
 	it("keeps an open picker: it binds again with the same rows, and follows changes after", async () => {
 		const leo = await n.person("Leo");
 		await picking(leo, n.pi, async (picker, ctx) => {
-			const before = picker.machines.value;
+			const before = await rowsNow(picker, ctx);
 			await n.reload();
 			await until(picker.state, (state) => state.kind === "live", within("bound again", ctx));
-			assert.deepEqual(picker.machines.value, before);
-			await tick(n.pi, device, AGENTS, "work", false);
-			await rowsWhen(picker, (rows) => rows[0]?.agentsWork === false, ctx);
+			assert.deepEqual(await rowsNow(picker, ctx), before);
+			await n.things.rename({ thing: device, name: "This box" }, context);
+			await rowsWhen(picker, (rows) => rows[0]?.name === "This box", ctx);
 		});
 		assert.deepEqual(n.world.errors, []);
 	});
@@ -219,14 +220,23 @@ describe("a reload of the plugin", () => {
 
 describe("who may hold it", () => {
 	it("a person and an agent present in the workspace; nobody else, and never the server", async () => {
-		const family = await n.workspace("s1");
+		const family = await n.workspace(ids.session("s1"));
 		const leo = await n.person("Leo", family);
-		const kim = await n.person("Kim", await n.workspace("s2"));
-		const agent: P4Principal = { kind: "worker", session: "s1" };
-		await picking(agent, family, async (picker) => {
-			assert.deepEqual(picker.machines.value, [{ id: device, name: "This device", usable: true, agentsWork: true }]);
+		const kim = await n.person("Kim", await n.workspace(ids.session("s2")));
+		const agent: P4Principal = { kind: "worker", session: ids.session("s1") };
+		await picking(agent, family, async (picker, ctx) => {
+			assert.deepEqual(await rowsNow(picker, ctx), [
+				{
+					machine: device,
+					name: "This device",
+					sortName: "this device",
+					usable: true,
+					agentsWork: true,
+					status: "ready",
+				},
+			]);
 		});
-		await picking(leo, family, async (picker) => assert.equal(picker.machines.value.length, 1));
+		await picking(leo, family, async (picker, ctx) => assert.equal((await rowsNow(picker, ctx)).length, 1));
 		await refused(
 			picking(kim, family, async () => undefined),
 			"forbidden",
@@ -243,22 +253,22 @@ describe("who may hold it", () => {
 	it("refuses a workspace that is only an inherited property of the answers (toString, constructor)", async () => {
 		const leo = await n.person("Leo");
 		await refused(
-			picking(leo, "toString", async () => undefined),
+			picking(leo, ids.workspace("toString"), async () => undefined),
 			"forbidden",
 			"notHere",
 		);
 		await refused(
-			picking(leo, "constructor", async () => undefined),
+			picking(leo, ids.workspace("constructor"), async () => undefined),
 			"forbidden",
 			"notHere",
 		);
 	});
 
 	it("loses a person taken out of the workspace", async () => {
-		const family = await n.workspace("s1");
+		const family = await n.workspace(ids.session("s1"));
 		const leo = await n.person("Leo", family);
 		await picking(leo, family, async (picker, ctx) => {
-			await n.things.removeParty({ workspace: family, party: { kind: "person", person: leo.id } }, context);
+			await n.things.unsetRole({ workspace: family, party: { kind: "person", person: leo.person } }, context);
 			await until(picker.state, (state) => state.kind === "failed", within("denied", ctx));
 		});
 	});
@@ -269,23 +279,43 @@ describe("its cost", () => {
 		const leo = await n.person("Leo");
 		const notebook = await board(n.pi);
 		await picking(leo, n.pi, async (picker, ctx) => {
-			const first = picker.machines.value;
 			const values: (readonly Row[])[] = [];
 			const watch = await picker.machines.watch(ctx);
 			watch.start(async (call) => {
-				if (call.kind === "value" && call.value !== first) values.push(call.value);
+				if (call.kind === "value") values.push(call.value.rows);
 			});
 			const runs = n.count("chord.query.runs");
-			// A tick on another kind's thing changes the caller's answers, not a row: nothing is sent.
-			await tick(n.pi, notebook, { kind: "person", person: leo.id }, "read", false);
-			await tick(n.pi, device, AGENTS, "work", false);
-			await rowsWhen(picker, (rows) => rows[0]?.agentsWork === false, ctx);
+			// A role on another kind's thing changes the caller's answers, not a row: nothing is sent.
+			await n.role(n.pi, notebook, { kind: "person", person: leo.person }, "viewer");
+			await n.things.rename({ thing: device, name: "This box" }, context);
+			await rowsWhen(picker, (rows) => rows[0]?.name === "This box", ctx);
 			await watch.stop();
 			assert.equal(n.count("chord.query.runs"), runs);
 			assert.deepEqual(
-				values.map((rows) => rows.map(({ agentsWork }) => agentsWork)),
-				[[false]],
-				"one new value: the Agents' Work withheld",
+				values.map((rows) => rows.map(({ name }) => name)),
+				[["This box"]],
+				"one new value: the rename",
+			);
+		});
+	});
+
+	it("tells a change of one machine as its row alone", async () => {
+		const leo = await n.person("Leo");
+		await box(n.pi, "a box");
+		await picking(leo, n.pi, async (picker, ctx) => {
+			const ops: (readonly unknown[])[] = [];
+			const watch = await picker.machines.watch(ctx);
+			watch.start(async (call) => {
+				if (call.kind === "value") ops.push(...call.ops);
+			});
+			await n.things.rename({ thing: device, name: "This box" }, context);
+			await rowsWhen(picker, (rows) => rows[1]?.name === "This box", ctx);
+			await watch.stop();
+			assert.ok(ops.length > 0, "the rename told");
+			assert.deepEqual(
+				ops.filter((op) => !(Array.isArray(op[1]) && op[1][0] === "rows" && op[1][1] === 1)),
+				[],
+				"only This device's row (the second) changes",
 			);
 		});
 	});

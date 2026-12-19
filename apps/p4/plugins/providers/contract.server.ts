@@ -1,245 +1,109 @@
-// The providers plugin's server-side contract: the model providers' store (`ModelProviderStore`: each one's opaque Secrets
-// token and revision, its account's model ids, the refresh lease, its request auth), the sign-in flows (`CredentialFlows`,
-// a registry: one entry per flow) and the people's attempts (`CredentialSignIns`, one object per person), pi-ai's
-// providers the built-in kinds sign in with, each loaded at its first use (`ModelProviderTypes`, this plugin's own
-// registry), one model provider's
-// account models (`ModelProviderAccount`), and the one computation of which model providers reach a session's agent or
-// a new session's agents (`SessionModelSet`, `NewSessionModelSet`). Server code of this plugin only (the flows registry is the extension
-// point MCP and Radius sign-ins add flows to later).
+// The providers plugin's contract for server code (`@earendil-works/p4/v1/server/providers`).
+// A pi-ai credential a plugin stores in Secrets is refreshed under its row's lease, as the built-in kinds keep theirs.
 
-import {
-	type AuthEvent,
-	type AuthPrompt,
-	arr,
-	bool,
-	type Ctx,
-	defineRegistry,
-	int,
-	type JsonValue,
-	local,
-	type MessageData,
-	map,
-	method,
-	nul,
-	obj,
-	oneOf,
-	opt,
-	type P4Principal,
-	type Provider,
-	queries,
-	type Static,
-	str,
-	type TableItem,
-	union,
-	unknown,
+import type {
+	Api,
+	Context,
+	Ctx,
+	EpochMs,
+	Host,
+	JsonValue,
+	KindName,
+	Model,
+	P4Principal,
+	Provider,
+	Reference,
+	TableItem,
+	ThingId,
 } from "@earendil-works/p4/v1";
-import { Attempt, ModelInfo, ProviderRows, RequestAuth, SignInMethod } from "./contract.ts";
+import type { Secrets } from "@earendil-works/p4/v1/server/secrets";
+import type { ModelId, ProviderId, ProviderTypeId, SignInMethod, TypedModelInfo } from "./contract.ts";
+import { providersPlugin } from "./plugin.ts";
+import type { CredentialChange } from "./stored-credential.ts";
+
+export { AccountCatalog, usableModels } from "./catalog-models.ts";
+export { CheckSchedule } from "./check-schedule.ts";
+export { piAiFlow } from "./credential-flows.ts";
+export { listOffers } from "./list-offers.ts";
+export { modelDefinition, modelInfo, typedModelInfo } from "./model-definitions.ts";
+export { ModelRows, modelRows } from "./model-rows.ts";
+export { setPromptCache } from "./prompt-cache.ts";
+export { authorizeStored, CredentialChange, redactedAnswer, settleStored } from "./stored-credential.ts";
 
 /**
- * A model provider as its many holders read it: its thing, its provider, how it signed in, whether its last refresh
- * worked, and the ids of its account's models (`null`: all of its provider's). Never the credential.
+ * A pi-ai credential stored in Secrets under thing `thing` at `token`, as the owner's row selecting it has it: how it
+ * signs in, when it last needed a sign-in (0: it works), and which server host holds its refresh lease (`""`: none).
  */
-export const ModelProviderRow = obj({
-	thing: str(),
-	provider: str(),
-	method: SignInMethod,
-	status: oneOf("signedIn", "signInAgain"),
-	models: union([arr(str()), nul()]),
-});
-
-/** A model provider as its many holders read it (see `ModelProviderRow`). */
-export type ModelProviderRow = Static<typeof ModelProviderRow>;
-
-/** Provider metadata that may be updated while the row remains at the Secrets revision the writer read. */
-export const ProviderChange = obj({
-	method: opt(SignInMethod),
-	holder: opt(str()),
-	failedAt: opt(int()),
-	models: opt(union([arr(str()), nul()])),
-});
-
-/** A conditional provider metadata update (see `ProviderChange`). */
-export type ProviderChange = Static<typeof ProviderChange>;
+export type StoredCredential = {
+	readonly thing: ThingId;
+	readonly token: string;
+	readonly method: SignInMethod;
+	readonly failedAt: EpochMs;
+	readonly holder: string;
+};
 
 /**
- * Every model provider of a built-in kind, keyed by its thing's id: its Secrets token and revision, its account's model
- * ids, and its request auth, refreshed here and only here. Server code of this plugin only: it checks
- * no caller (the things layer admits them).
+ * What `authorizeStored` needs of a stored credential's owner: its Secrets, the server's host (whose incarnation holds
+ * a refresh lease, and through which writes that outlive the owner's object go), one transactional step on its row and
+ * the models its account's cut is made from; the rules on the row (a change counts only while it selects the token)
+ * are `authorizeStored`'s and `settleStored`'s.
  */
-export const ModelProviderStore = local("providers.model-providers", {
-	version: 3,
-	params: {},
-	members: {
-		/** Model provider `thing`'s row, without its Secrets token or revision. */
-		rows: queries(ModelProviderRow, { one: obj({ thing: str() }) }),
-		/** Stores a new model provider's credential in Pi's fixed file vault. */
-		create: method(obj({ thing: str(), provider: str(), credential: unknown() })),
-		/** Replaces a model provider's credential, of the same provider (a sign-in again; another account allowed). */
-		replace: method(obj({ thing: str(), provider: str(), credential: unknown() })),
-		/** Removes a model provider's row. Safe to repeat. */
-		remove: method(obj({ thing: str() })),
-		/** One request's auth for model provider `thing`, refreshed here when it expired (one refresh at a time). */
-		authorize: method(obj({ thing: str() }), RequestAuth),
-		/** Changes model provider `thing`'s metadata while its row is still at `expectedRevision`. */
-		settle: method(obj({ thing: str(), expectedRevision: str(), change: ProviderChange })),
-		/** Reserves safe metadata before replacing a credential in Secrets. */
-		prepareCredential: method(
-			obj({
-				operation: str(),
-				kind: oneOf("signIn", "refresh"),
-				thing: str(),
-				expectedRevision: str(),
-				change: ProviderChange,
-			}),
-			union([obj({ kind: oneOf("prepared") }), obj({ kind: oneOf("busy") }), obj({ kind: oneOf("changed") })]),
-		),
-		/** Settles metadata for a prepared credential write already committed as `revision` in Secrets. */
-		settleCredential: method(
-			obj({
-				operation: str(),
-				kind: oneOf("signIn", "refresh"),
-				thing: str(),
-				expectedRevision: str(),
-				revision: str(),
-				change: ProviderChange,
-			}),
-		),
-		/** Cancels one exact credential replacement that did not commit in Secrets. */
-		cancelCredential: method(obj({ thing: str(), operation: str() })),
-		/** This Pi's device id, made at its first use (an OAuth sign-in that sends one). */
-		device: method(obj({}), str()),
-	},
-});
+export type CredentialRow = {
+	readonly secrets: Reference<typeof Secrets>;
+	readonly host: Host<P4Principal>;
+	/**
+	 * In one transaction: `decide` gets the row (`undefined`: none) and answers what to write on it (`change`, none:
+	 * nothing) and what to answer.
+	 */
+	step<T>(
+		decide: (row: StoredCredential | undefined) => { readonly change?: CredentialChange; readonly answer: T },
+		context: Context,
+	): Promise<T>;
+	/** `settleStored` through the owner's current object, under no caller's context: for a refresh that outlived it. */
+	settleLater(token: string, change: CredentialChange): Promise<boolean>;
+	/**
+	 * The models a rotated credential's account is cut from (its provider's live catalog now): read only when its
+	 * provider cuts (`filterModels`).
+	 */
+	models(ctx: Ctx<P4Principal>): Promise<readonly Model<Api>[]>;
+};
 
 /**
- * A pi-ai provider the built-in kinds sign in, refresh and list models with: its id, its name, and loading it (its
- * module imported at the first call, the same provider answered after it), so the server holds only the providers
- * in use.
+ * A pi-ai provider the built-in kinds sign in, refresh and list models with: its id (`providerType`), its name, and
+ * loading it (its module imported at the first call, the same provider answered after it), so the server holds only the
+ * providers in use.
  */
 export type ModelProviderType = {
-	readonly id: string;
+	readonly providerType: ProviderTypeId;
 	readonly name: string;
 	load(): Promise<Provider>;
 };
 
 /** pi-ai's providers the built-in kinds use, by provider id (the first by plugin name wins). */
-export const ModelProviderTypes = defineRegistry<
+export const ModelProviderTypes = providersPlugin.registry<
 	readonly ModelProviderType[],
-	ReadonlyMap<string, TableItem<ModelProviderType>>
->("providers.model-provider-types", { version: 1 });
+	ReadonlyMap<ProviderTypeId, TableItem<ModelProviderType>>
+>("model-provider-types", { version: 1 });
 
 /**
- * Where a model provider kind's models are defined: its kind's name, and model `model` of its thing `thing` as pi-ai's
- * definition (plain JSON), as the thing's account has it now (`undefined`: it has no such model). `SessionModels`
- * answers a session's worker from it, for every kind implementing the interface (a built-in kind's entry reads its
- * account; a test kind's or a third party's its own data).
+ * Where a model provider kind's models are defined: its kind's name, and model `model` of its thing `provider` as
+ * pi-ai's definition (plain JSON), as the thing's account has it now (`undefined`: it has no such model).
+ * `SessionModels` answers a session's worker from it, for every kind implementing the interface (a built-in kind's
+ * entry reads its account; a test kind's or a third party's its own data).
  */
 export type ModelDefinitionSource = {
-	readonly kind: string;
-	definition(thing: string, model: string, ctx: Ctx<P4Principal>): Promise<JsonValue | undefined>;
+	readonly kind: KindName;
+	definition(provider: ProviderId, model: ModelId, ctx: Ctx<P4Principal>): Promise<JsonValue | undefined>;
+	/**
+	 * Thing `provider`'s image and classifier models now, each one `definition` answers (none: a kind without any). An id
+	 * a chat model of the thing has is never one of them: definitions are looked up by id.
+	 */
+	typed?(provider: ProviderId, ctx: Ctx<P4Principal>): Promise<readonly TypedModelInfo[]>;
 };
 
 /** The model definitions by kind name: one entry per kind; the first by plugin name wins, a duplicate is reported. */
-export const ModelDefinitions = defineRegistry<
+// 2: `typed`, a kind's image and classifier models.
+export const ModelDefinitions = providersPlugin.registry<
 	readonly ModelDefinitionSource[],
-	ReadonlyMap<string, TableItem<ModelDefinitionSource>>
->("providers.model-definitions", { version: 1 });
-
-/** What a flow asks and tells the person while it runs (pi-ai's login interaction). */
-export type CredentialInteraction = {
-	readonly signal: AbortSignal;
-	prompt(prompt: AuthPrompt): Promise<string>;
-	notify(event: AuthEvent): void;
-};
-
-/** One way a flow signs in: its id (`"oauth"`, `"api_key"`) and its label. */
-export type CredentialMethod = { readonly method: string; readonly label: MessageData };
-
-/**
- * A sign-in flow: its name (a model provider kind's flow is named as the kind), how it signs in, and running it, which
- * answers the credential (JSON, held on the server until a make or a sign-in again adopts it).
- */
-export type CredentialFlow = {
-	readonly flow: string;
-	readonly methods: readonly CredentialMethod[];
-	run(
-		interaction: CredentialInteraction,
-		options: { readonly method: string },
-		ctx: Ctx<P4Principal>,
-	): Promise<JsonValue>;
-};
-
-/** The sign-in flows, by flow name: one entry per flow; the first by plugin name wins, a duplicate is reported. */
-export const CredentialFlows = defineRegistry<
-	readonly CredentialFlow[],
-	ReadonlyMap<string, TableItem<CredentialFlow>>
->("providers.credential-flows", { version: 1 });
-
-/** A finished sign-in, adopted: its flow and its credential. */
-export const Adopted = obj({ flow: str(), credential: unknown() });
-
-/**
- * Person `person`'s sign-ins (`person`: their id), in memory: the one running (`attempt`) and the credentials of
- * finished ones, each waiting for a while for the make or sign-in again that adopts it. Server code of this plugin
- * only: `CredentialSignIn` forwards a person's page to their own object.
- */
-export const CredentialSignIns = local("providers.credential-sign-ins", {
-	version: 1,
-	params: { person: str() },
-	members: {
-		/** The person's current sign-in: running, finished (its credential waiting), or ended; `null`: none. */
-		attempt: union([Attempt, nul()]),
-		/** Starts a sign-in of `flow` by `method`, ending the unfinished one; answers its id. */
-		start: method(obj({ flow: str(), method: str() }), str()),
-		/** Answers the running sign-in's question `prompt`. */
-		answer: method(obj({ prompt: str(), value: str({ max: 100_000 }) })),
-		/** Ends sign-in `attempt` (a finished one's credential is dropped). */
-		cancel: method(obj({ attempt: str() })),
-		/**
-		 * Takes finished sign-in `attempt`'s credential, once (for the thing that will keep it): refused for an attempt
-		 * this person has not finished, used or let run out.
-		 */
-		adopt: method(obj({ attempt: str() }), Adopted),
-		/** Holds `credential` of `flow` as a finished sign-in of this person, for server code's own make; its id. */
-		hold: method(obj({ flow: str(), credential: unknown() }), str()),
-	},
-});
-
-/**
- * Model provider `thing`'s account at pi-ai's provider `provider` (its kind's), the same for every holder: its
- * provider, its provider's name, its account's models as pi-ai's definitions (plain JSON) and as summaries; `null`
- * while it has no row of that provider (or its provider is gone). Live once its provider is loaded.
- */
-export const ModelProviderAccount = local("providers.model-provider-account", {
-	version: 1,
-	params: { thing: str(), provider: str() },
-	members: {
-		account: union([
-			nul(),
-			obj({ provider: str(), providerName: str(), models: arr(unknown()), infos: arr(ModelInfo) }),
-		]),
-	},
-});
-
-/**
- * Which model providers reach agents, nearest last, whether the list is complete (each listed one's rows in), the
- * listed ones' rows in that order and their kinds by thing (what `SessionModels.list` and `definition` read).
- */
-const ProviderSet = { complete: bool(), providers: arr(str()), rows: arr(ProviderRows), kinds: map(str()) };
-
-/** The model providers session `session`'s agent may Use: one computation for every holder of `SessionModels`. */
-export const SessionModelSet = local("providers.session-model-set", {
-	version: 1,
-	params: { session: str() },
-	members: ProviderSet,
-});
-
-/**
- * The model providers a new session's agents in `workspace` would get: one computation for every holder of
- * `NewSessionModels` there.
- */
-export const NewSessionModelSet = local("providers.new-session-model-set", {
-	version: 1,
-	params: { workspace: str() },
-	members: ProviderSet,
-});
+	ReadonlyMap<KindName, TableItem<ModelDefinitionSource>>
+>("model-definitions", { version: 2 });

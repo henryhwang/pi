@@ -1,7 +1,7 @@
-// The last apply's record (`control.plugins`' `lastApply`), kept in the data directory (`server/last-apply.json`) so it
-// outlives whoever asked for the apply and a restart: read once at the start (the next apply's number continues from
-// it), written after each apply to a temporary file renamed over it, one write after another in the order of the
-// records' numbers, so a record is never replaced by an older one.
+// The last apply's record (`ControlPlugins`' `lastApply`), kept in the data directory (`server/last-apply.json`).
+// Kept so it outlives whoever asked and a restart: read once at the start (the next apply's number continues from it),
+// written after each apply to a temporary file renamed over it, one write after another in the order of the records'
+// numbers, so a record is never replaced by an older one.
 
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { FollowedValue } from "./followed-value.ts";
 export class ApplyRecords {
 	readonly #file: string;
 	readonly #report: (error: unknown) => void;
-	/** What `control.plugins` follows: the last record, `null` before the first. */
+	/** What `ControlPlugins` follows: the last record, `null` before the first. */
 	readonly followed: FollowedValue<ApplyRecord | null>;
 	/** The number the last record took (0 before the first). */
 	#seq: number;
@@ -42,7 +42,9 @@ export class ApplyRecords {
 		return this.#seq;
 	}
 
-	/** Takes `record` as the last one: `control.plugins` gets it at once, its file after the writes before it. */
+	/**
+	 * Takes `record` as the last one: `ControlPlugins` gets it at once, its file after the writes before it.
+	 */
 	record(record: ApplyRecord): void {
 		this.followed.set(record);
 		this.#writing = this.#writing.then(() => this.#write(record));
@@ -82,7 +84,7 @@ async function readRecord(file: string, report: (error: unknown) => void): Promi
 		const value: unknown = JSON.parse(text);
 		const wrong = checkValue(ApplyRecordSchema, value);
 		if (wrong === undefined) return value as ApplyRecord;
-		report(new Error(`p4: ${file} is no apply record: ${wrong}`));
+		report(new Error(`pi-roam: ${file} is no apply record: ${wrong}`));
 	} catch (error) {
 		report(error);
 	}
