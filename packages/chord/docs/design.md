@@ -4130,7 +4130,16 @@ Order: the server, then every running worker by the same rules, then the clients
   sharing a `package.json` share one install. What is installed for a plugin is its package's hash (its bytes, with its
   install top's when that is another file): every discovery compares it, so other bytes (a first `package.json` too) ask
   for an install without an event, and an install counts the bytes its own discovery read, a later edit asking again; an
-  install rebuilds every facet whose build bundled a package from that top. esbuild is an optional peer dependency.
+  install rebuilds every facet whose build bundled a package from that top. `acceptInstall(accept)` credits the same way without
+  npm: an app accepts installs someone else ran (an author's own `npm install` in their folder, which nothing under
+  `node_modules` being watched can show). One discovery; `accept(top, sharers)` judges each install top a plugin of it
+  (chosen or excluded) asks an install for by the bytes it read, with every plugin sharing that top as it read them (an
+  app's evidence: npm's lockfile matching them); an accepted top is credited, then one
+  verify, and the next apply rebuilds from `node_modules` as it is. One discovery for all tops: a judgement and its
+  credit see the same bytes, and an edit made after it is never credited by a later sharer. A `chord.external`
+  package a facet loaded stays in Node's module cache until a new process (the app's judge decides whether that needs
+  a restart). The caller's abort or the close ends it at once, a judge running too: no judge starts after it, the tops
+  credited before it stay credited. esbuild is an optional peer dependency.
   A new repository comes from git (a shallow fetch of a ref) or npm (the packed package, its scripts not run,
   extracted): `installPlugin` stages it in a hidden folder of the root, checks it as discovery sees it, renames it into
   place and installs its dependencies; `fetchPlugin(source, dir, ctx, { npmCommand, maxUnpackedBytes })` is its fetch
@@ -4221,6 +4230,8 @@ Order: the server, then every running worker by the same rules, then the clients
     followed component by component, a linked directory's too. An install counts what its discovery read as installed at
     once, whatever its caller does next, then verifies: an edit made while it ran asks again; it dirties the plugins
     installing at its top then (not a copy that won the name meanwhile) and those whose running code bundled from it.
+    `acceptInstall` (installs the app accepts, made outside Chord) counts the bytes its one discovery read and dirties
+    the same way.
     **`set`** (discover again) is latched: raised when an entry comes or goes where discovery looks (outside every
     plugin: anything under a root or a repository linked into one from outside it, limited with `only` to the selected
     folders and the entries and manifests on the way to them; a plugin's folder or its `src/`, a facet file at its top
@@ -5133,11 +5144,13 @@ draft.notice = messages.message("saved", note.title, note.at);   // { namespace:
   list first and so evict first whatever its age (`"42"`). Picks stored before (under the bare canonical JSON) are never
   read again, so every app's picks reset once with this change, and age out under the bound. A client's
   `followActiveLanguage(host, preferred, changed, report, ctx)` resolves the locale: the pick when a catalog offers it
-  (or a base or another region of its language), else the first of the device's languages offered (`navigator.languages`
+  (or a base, or another region of its language written in the same script: `zh-Hant` for `zh-TW`, never `zh-Hans`),
+  else the first of the device's languages offered (`navigator.languages`
   on a page, followed on `languagechange`; the system locale in the terminal: the launcher's `locales`, by default
   `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, then `Intl`'s, passed in the bridge's start), else English (the source of
-  truth), else the first offered. The result, a `Language` (`{ locale, dir, chain, translations, report }`; `dir` from
-  the locale's likely script), is the host's page state under `chord.language`, which `useMessages` and `scope.messages`
+  truth), else the first offered. The result, a `Language` (`{ locale, formats, dir, chain, translations, report }`;
+  `formats` the device's own tag of the locale's language and script, in which dates and numbers are formatted (`en-IN`
+  for English texts on an Indian device), else the locale; `dir` from the locale's likely script), is the host's page state under `chord.language`, which `useMessages` and `scope.messages`
   follow; it changes only when the locale or the index does, nothing reloads. The follower keeps no index of its own:
   when `Translations` loses its value (its provider went, or a reload retired its composition and the next one throws)
   the language falls back to no translations until the registry has one again (§17). A page writes `lang` and `dir`
